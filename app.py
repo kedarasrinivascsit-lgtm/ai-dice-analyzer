@@ -42,6 +42,15 @@ HISTORY_COLUMNS = [
     "freq_6",
 ]
 
+RTC_CONFIG = {
+    "iceServers": [
+        {"urls": ["stun:stun.l.google.com:19302"]},
+        {"urls": ["stun:stun1.l.google.com:19302"]},
+        {"urls": ["stun:stun2.l.google.com:19302"]},
+    ],
+    "iceCandidatePoolSize": 10,
+}
+
 
 # ---------------- HISTORY & ANALYTICS HELPERS ----------------
 
@@ -146,15 +155,10 @@ def render_frequency_section(recognized_faces, key_prefix="freq"):
 # ---------------- BRIGHTNESS CORRECTION ----------------
 
 def auto_brightness_correction(frame, previous_gamma=1.0):
-
     if frame is None or frame.size == 0:
         return frame, previous_gamma
 
-    gray = cv2.cvtColor(
-        frame,
-        cv2.COLOR_BGR2GRAY
-    )
-
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     brightness = float(np.percentile(gray, 90))
     target_brightness = 205.0
 
@@ -169,12 +173,10 @@ def auto_brightness_correction(frame, previous_gamma=1.0):
         )
 
     desired_gamma = float(np.clip(desired_gamma, 0.65, 2.0))
-
     gamma = previous_gamma * 0.85 + desired_gamma * 0.15
     gamma = float(np.clip(gamma, 0.65, 2.0))
 
     inverse_gamma = 1.0 / gamma
-
     lookup_table = np.array([
         ((value / 255.0) ** inverse_gamma) * 255
         for value in range(256)
@@ -182,6 +184,353 @@ def auto_brightness_correction(frame, previous_gamma=1.0):
 
     corrected = cv2.LUT(frame, lookup_table)
     return corrected, gamma
+
+
+# ---------------- TOP-LEVEL WEBRTC VIDEO PROCESSORS ----------------
+
+class CameraProcessor(VideoProcessorBase):
+    STABLE_FRAME_LIMIT = 3
+    STABLE_MOVEMENT_PX = 3.0
+    UNLOCK_MOVEMENT_FRAMES = 3
+
+    def __init__(self):
+        self.tracker = DiceTracker(max_distance=100, max_missing=8)
+        self.lock = threading.Lock()
+        self.previous_centers = {}
+        self.previous_boxes = {}
+        self.stable_frames = {}
+        self.face_results = {}
+        self.locked_centers = {}
+        self.movement_breaks = {}
+        self.dice_count = 0
+        self.tracked_count = 0
+        self.detection_status = "CAMERA STARTING"
+        self.reset_requested = False
+        self.frame_width = 0
+        self.frame_height = 0
+        self.fps = 0.0
+        self.previous_frame_time = None
+        self.exposure_gamma = 1.0
+
+    def get_snapshot(self):
+        with self.lock:
+            items = []
+            for track_id in sorted(self.face_results.keys()):
+                res = self.face_results[track_id]
+                items.append({
+                    "id": track_id,
+                    "face": res.get("face"),
+                    "confidence": res.get("confidence", 0.0),
+                    "status": res.get("status", "UNCERTAIN")
+                })
+            return {
+                "dice_count": self.dice_count,
+                "tracked_count": self.tracked_count,
+                "status": self.detection_status,
+                "fps": self.fps,
+                "items": items
+            }
+
+    def recv(self, frame):
+        image = frame.to_ndarray(format="bgr24")
+        image, self.exposure_gamma = auto_brightness_correction(image, self.exposure_gamma)
+        self.frame_height, self.frame_width = image.shape[:2]
+
+        current_time = time.perf_counter()
+        if self.previous_frame_time is not None:
+            elapsed = current_time - self.previous_frame_time
+            if elapsed > 0:
+                instant_fps = 1.0 / elapsed
+                self.fps = instant_fps if self.fps == 0 else (self.fps * 0.8 + instant_fps * 0.2)
+        self.previous_frame_time = current_time
+
+        detections = detect_dice_in_frame(image)
+
+        with self.lock:
+            if self.reset_requested:
+                self.tracker = DiceTracker(max_distance=100, max_missing=8)
+                self.previous_centers.clear()
+                self.previous_boxes.clear()
+                self.stable_frames.clear()
+                self.face_results.clear()
+                self.locked_centers.clear()
+                self.movement_breaks.clear()
+                self.dice_count = 0
+                self.tracked_count = 0
+                self.reset_requested = False
+
+            tracks = self.tracker.update(detections)
+            self.dice_count = len(detections)
+            self.detection_status = "DICE DETECTED" if self.dice_count > 0 else "SEARCHING FOR DICE"
+
+            active_track_ids = set(tracks.keys())
+            state_dicts = (
+                self.previous_centers,
+                self.previous_boxes,
+                self.stable_frames,
+                self.face_results,
+                self.locked_centers,
+                self.movement_breaks
+            )
+
+            for track_id in list(self.previous_centers.keys()):
+                if track_id not in active_track_ids:
+                    for state in state_dicts:
+                        state.pop(track_id, None)
+
+            for track_id in list(self.face_results.keys()):
+                if track_id not in active_track_ids:
+                    for state in state_dicts:
+                        state.pop(track_id, None)
+
+            for track_id, track in tracks.items():
+                if track["missing"] > 0:
+                    continue
+
+                x, y, w, h = map(int, track["bbox"])
+                center = (float(track["center"][0]), float(track["center"][1]))
+
+                x1 = max(0, x)
+                y1 = max(0, y)
+                x2 = min(image.shape[1], x + w)
+                y2 = min(image.shape[0], y + h)
+
+                if track_id in self.face_results:
+                    locked_center = self.locked_centers.get(track_id, center)
+                    displacement = (
+                        (center[0] - locked_center[0]) ** 2
+                        + (center[1] - locked_center[1]) ** 2
+                    ) ** 0.5
+                    unlock_distance = max(12.0, 0.15 * max(w, h))
+
+                    if displacement > unlock_distance:
+                        self.movement_breaks[track_id] = self.movement_breaks.get(track_id, 0) + 1
+                    else:
+                        self.movement_breaks[track_id] = 0
+
+                    if self.movement_breaks.get(track_id, 0) >= self.UNLOCK_MOVEMENT_FRAMES:
+                        self.face_results.pop(track_id, None)
+                        self.locked_centers.pop(track_id, None)
+                        self.movement_breaks[track_id] = 0
+                        self.stable_frames[track_id] = 0
+                        self.previous_centers[track_id] = center
+                        self.previous_boxes[track_id] = (w, h)
+
+                if track_id not in self.face_results:
+                    previous = self.previous_centers.get(track_id)
+                    previous_box = self.previous_boxes.get(track_id)
+
+                    if previous is None:
+                        self.stable_frames[track_id] = 0
+                    else:
+                        movement = (
+                            (center[0] - previous[0]) ** 2
+                            + (center[1] - previous[1]) ** 2
+                        ) ** 0.5
+
+                        size_stable = True
+                        if previous_box is not None:
+                            old_w, old_h = previous_box
+                            width_change = abs(w - old_w) / max(old_w, 1)
+                            height_change = abs(h - old_h) / max(old_h, 1)
+                            size_stable = (width_change <= 0.08 and height_change <= 0.08)
+
+                        if movement <= self.STABLE_MOVEMENT_PX and size_stable:
+                            self.stable_frames[track_id] = self.stable_frames.get(track_id, 0) + 1
+                        else:
+                            self.stable_frames[track_id] = 0
+
+                    self.previous_centers[track_id] = center
+                    self.previous_boxes[track_id] = (w, h)
+
+                    if self.stable_frames.get(track_id, 0) >= self.STABLE_FRAME_LIMIT:
+                        if x2 > x1 and y2 > y1:
+                            captured_crop = image[y1:y2, x1:x2].copy()
+                            if captured_crop.size > 0:
+                                try:
+                                    resized_crop = cv2.resize(
+                                        captured_crop,
+                                        (240, 240),
+                                        interpolation=cv2.INTER_AREA
+                                    )
+                                    result = recognize_face(resized_crop)
+                                    self.face_results[track_id] = result
+                                    self.locked_centers[track_id] = center
+                                    self.movement_breaks[track_id] = 0
+                                except Exception:
+                                    self.face_results[track_id] = {
+                                        "face": None,
+                                        "confidence": 0.0,
+                                        "status": "UNCERTAIN"
+                                    }
+                                    self.locked_centers[track_id] = center
+                                    self.movement_breaks[track_id] = 0
+
+                label = f"Die ID: {track_id}"
+                box_color = (0, 200, 255)
+
+                if track_id in self.face_results:
+                    face = self.face_results[track_id].get("face")
+                    if face is not None:
+                        label += f" | Face: {face} | LOCKED"
+                        box_color = (0, 255, 0)
+                    else:
+                        label += " | Uncertain | LOCKED"
+                        box_color = (0, 140, 255)
+                elif self.stable_frames.get(track_id, 0) >= self.STABLE_FRAME_LIMIT:
+                    label += " | Capturing"
+                else:
+                    label += f" | Stabilizing {self.stable_frames.get(track_id, 0)}/{self.STABLE_FRAME_LIMIT}"
+
+                cv2.rectangle(image, (x1, y1), (x2, y2), box_color, 2)
+                cv2.putText(
+                    image, label, (x1, max(25, y1 - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, box_color, 2
+                )
+
+            recognized_faces = [
+                result["face"]
+                for result in self.face_results.values()
+                if result.get("face") is not None
+            ]
+            frequencies = Counter(recognized_faces)
+            self.tracked_count = sum(1 for track in tracks.values() if track["missing"] == 0)
+
+            if frequencies:
+                highest_frequency = max(frequencies.values())
+                most_frequent_faces = [
+                    face for face, count in frequencies.items() if count == highest_frequency
+                ]
+                most_frequent_text = "Most frequent: " + ", ".join(map(str, sorted(most_frequent_faces)))
+            else:
+                most_frequent_text = "Most frequent: Waiting..."
+
+            overlay_items = [
+                (f"Dice detected: {self.dice_count}", (20, 35), 0.7, (0, 255, 255)),
+                (f"Tracked dice: {self.tracked_count}", (20, 70), 0.7, (255, 255, 0)),
+                (f"Recognized faces: {len(recognized_faces)}", (20, 105), 0.7, (0, 255, 0)),
+                (
+                    "Face frequency: " + " | ".join(f"{face}:{frequencies.get(face, 0)}" for face in range(1, 7)),
+                    (20, 140), 0.55, (255, 255, 255)
+                ),
+                (most_frequent_text, (20, 175), 0.65, (0, 255, 0)),
+                (
+                    self.detection_status, (20, 210), 0.7,
+                    (0, 255, 0) if self.dice_count > 0 else (0, 0, 255)
+                ),
+                (f"FPS: {self.fps:.1f}", (20, 245), 0.65, (255, 200, 0)),
+            ]
+
+            for overlay_text, position, scale, color in overlay_items:
+                cv2.putText(image, overlay_text, position, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2)
+
+        return av.VideoFrame.from_ndarray(image, format="bgr24")
+
+
+class CupShakeProcessor(VideoProcessorBase):
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cup_diameter_m = 0.085
+        self.focal_length_px = 650.0
+        self.tracker = CupMotionTracker(
+            cup_diameter_m=self.cup_diameter_m,
+            focal_length_px=self.focal_length_px,
+        )
+        self.mode = "IDLE"
+        self.initial_faces = [1]
+        self.verified_faces = []
+        self.calibrate_requested = False
+        self.reset_requested = False
+        self.start_time = None
+        self.exposure_gamma = 1.0
+
+    def update_calibration(self, cup_diameter_cm, focal_length_px):
+        with self.lock:
+            self.cup_diameter_m = cup_diameter_cm / 100.0
+            self.focal_length_px = float(focal_length_px)
+            self.tracker.cup_diameter_m = self.cup_diameter_m
+            self.tracker.focal_length_px = self.focal_length_px
+
+    def get_state(self):
+        with self.lock:
+            return {
+                "mode": self.mode,
+                "initial_faces": list(self.initial_faces),
+                "verified_faces": list(self.verified_faces),
+                "trajectory": list(self.tracker.trajectory),
+                "has_color": self.tracker.reference_hsv is not None,
+            }
+
+    def recv(self, frame):
+        image = frame.to_ndarray(format="bgr24")
+        image, self.exposure_gamma = auto_brightness_correction(image, self.exposure_gamma)
+        h, w = image.shape[:2]
+
+        with self.lock:
+            if self.reset_requested:
+                self.tracker = CupMotionTracker(
+                    cup_diameter_m=self.cup_diameter_m,
+                    focal_length_px=self.focal_length_px,
+                )
+                self.mode = "IDLE"
+                self.verified_faces = []
+                self.start_time = None
+                self.reset_requested = False
+
+            roi_w, roi_h = int(w * 0.22), int(h * 0.32)
+            rx1, ry1 = (w - roi_w) // 2, (h - roi_h) // 2
+
+            if self.calibrate_requested:
+                self.tracker.calibrate_cup_color(image, (rx1, ry1, roi_w, roi_h))
+                self.calibrate_requested = False
+
+            if self.mode in ("PRE_SHAKE", "POST_LIFT"):
+                detections = sorted(detect_dice_in_frame(image), key=lambda b: b[0])[:6]
+                scanned = []
+                for (dx, dy, dw, dh) in detections:
+                    crop = image[max(0, dy):min(h, dy + dh), max(0, dx):min(w, dx + dw)]
+                    res = recognize_face(crop)
+                    cv2.rectangle(image, (dx, dy), (dx + dw, dy + dh), (0, 255, 0), 2)
+                    if res.get("status") == "VALIDATED" and res.get("face") is not None:
+                        face_val = int(res["face"])
+                        scanned.append(face_val)
+                        cv2.putText(
+                            image, f"Face: {face_val}", (dx, max(25, dy - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2
+                        )
+                if scanned:
+                    if self.mode == "PRE_SHAKE":
+                        self.initial_faces = scanned
+                    else:
+                        self.verified_faces = scanned
+
+            elif self.mode == "TRACKING_SHAKE":
+                now = time.perf_counter()
+                if self.start_time is None:
+                    self.start_time = now
+                pose = self.tracker.track_frame(image, now - self.start_time)
+                if pose is not None:
+                    bx, by, bw, bh = pose["bbox"]
+                    z_cm = pose["pos"][1] * 100.0
+                    cv2.rectangle(image, (bx, by), (bx + bw, by + bh), (255, 180, 0), 2)
+                    cv2.putText(
+                        image,
+                        f"Cup Tracked | Dist: {z_cm:.1f} cm | Pts: {len(self.tracker.trajectory)}",
+                        (bx, max(25, by - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 180, 0), 2
+                    )
+            else:
+                cv2.rectangle(image, (rx1, ry1), (rx1 + roi_w, ry1 + roi_h), (200, 200, 200), 1)
+
+            faces_label = ", ".join(map(str, self.initial_faces))
+            cv2.putText(
+                image,
+                f"Stage: {self.mode} | Dice ({len(self.initial_faces)}): [{faces_label}]",
+                (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2
+            )
+
+        return av.VideoFrame.from_ndarray(image, format="bgr24")
 
 
 # ---------------- PAGE CONFIGURATION ----------------
@@ -222,7 +571,6 @@ facing_mode = "environment" if "Rear" in camera_choice else "user"
 # ---------------- DASHBOARD ----------------
 
 if page == "Dashboard":
-
     st.header("Dashboard")
 
     col1, col2, col3, col4 = st.columns(4)
@@ -232,7 +580,6 @@ if page == "Dashboard":
     col4.metric("Application", "Active")
 
     st.divider()
-
     history_df = load_analysis_history()
 
     if not history_df.empty:
@@ -249,9 +596,7 @@ if page == "Dashboard":
 
         if total_valid_all > 0:
             max_cnt = max(cumulative_counts.values())
-            top_faces = [
-                str(f) for f, c in cumulative_counts.items() if c == max_cnt
-            ]
+            top_faces = [str(f) for f, c in cumulative_counts.items() if c == max_cnt]
             overall_mode = f"Face {', '.join(top_faces)} ({max_cnt})"
         else:
             overall_mode = "N/A"
@@ -262,21 +607,13 @@ if page == "Dashboard":
         m3.metric("Validated Faces", total_valid_all)
         m4.metric("Overall Most Frequent", overall_mode)
 
-        st.bar_chart({
-            f"Face {face}": cumulative_counts[face]
-            for face in range(1, 7)
-        })
+        st.bar_chart({f"Face {face}": cumulative_counts[face] for face in range(1, 7)})
 
         st.subheader("Recent Analyses")
         st.dataframe(
             history_df[[
-                "timestamp",
-                "source",
-                "total_dice",
-                "validated_dice",
-                "uncertain_dice",
-                "recognized_values",
-                "most_frequent"
+                "timestamp", "source", "total_dice", "validated_dice",
+                "uncertain_dice", "recognized_values", "most_frequent"
             ]].head(5),
             use_container_width=True,
             hide_index=True
@@ -296,16 +633,11 @@ if page == "Dashboard":
 # ---------------- IMAGE ANALYSIS ----------------
 
 elif page == "Analyze Dice":
-
     st.header("Dice Board Analysis")
 
-    uploaded_file = st.file_uploader(
-        "Upload Dice Board Image",
-        type=["jpg", "jpeg", "png"]
-    )
+    uploaded_file = st.file_uploader("Upload Dice Board Image", type=["jpg", "jpeg", "png"])
 
     if uploaded_file is not None:
-
         image_bytes = uploaded_file.getvalue()
         image_array = np.frombuffer(image_bytes, np.uint8)
         original_image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
@@ -319,29 +651,18 @@ elif page == "Analyze Dice":
                 use_container_width=True
             )
 
-            if st.button(
-                "🔍 Analyze Dice",
-                type="primary",
-                use_container_width=True
-            ):
+            if st.button("🔍 Analyze Dice", type="primary", use_container_width=True):
                 temp_path = None
-
                 with st.spinner("Detecting and recognizing dice..."):
                     try:
-                        with tempfile.NamedTemporaryFile(
-                            suffix=".jpg",
-                            delete=False
-                        ) as temp_file:
+                        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
                             temp_file.write(image_bytes)
                             temp_path = temp_file.name
 
                         detected_dice = detect_dice(temp_path)
                         face_results = []
 
-                        for index, die_image in enumerate(
-                            detected_dice,
-                            start=1
-                        ):
+                        for index, die_image in enumerate(detected_dice, start=1):
                             result = recognize_face(die_image)
                             face_results.append({
                                 "die": index,
@@ -352,9 +673,7 @@ elif page == "Analyze Dice":
                             })
 
                         recognized_vals = [
-                            item["face"]
-                            for item in face_results
-                            if item["face"] is not None
+                            item["face"] for item in face_results if item["face"] is not None
                         ]
 
                         save_analysis_record(
@@ -375,18 +694,12 @@ elif page == "Analyze Dice":
                             Path(temp_path).unlink()
 
             if st.session_state.get("analysis_complete", False):
-
                 results = st.session_state["dice_results"]
 
                 st.divider()
                 st.subheader("Analysis Results")
 
-                recognized_faces = [
-                    item["face"]
-                    for item in results
-                    if item["face"] is not None
-                ]
-
+                recognized_faces = [item["face"] for item in results if item["face"] is not None]
                 uncertain = len(results) - len(recognized_faces)
 
                 col1, col2, col3 = st.columns(3)
@@ -401,18 +714,10 @@ elif page == "Analyze Dice":
                     columns = st.columns(5)
                     for index, item in enumerate(results):
                         with columns[index % 5]:
-                            st.image(
-                                cv2.cvtColor(
-                                    item["image"],
-                                    cv2.COLOR_BGR2RGB
-                                ),
-                                use_container_width=True
-                            )
+                            st.image(cv2.cvtColor(item["image"], cv2.COLOR_BGR2RGB), use_container_width=True)
                             st.markdown(f"**Die {item['die']}**")
                             if item["face"] is not None:
-                                st.success(
-                                    f"Face: {item['face']} ({item['confidence']:.2f})"
-                                )
+                                st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
                             else:
                                 st.warning("Uncertain")
 
@@ -423,431 +728,25 @@ elif page == "Analyze Dice":
 # ---------------- LIVE CAMERA ----------------
 
 elif page == "Live Camera":
-
     st.header("Live Dice Tracking and Recognition")
-
     st.write(
-        "Dice are tracked continuously. Face recognition "
-        "runs on a captured frame after the die becomes stable. "
-        "Results remain locked until meaningful movement is detected."
+        "Dice are tracked continuously. Face recognition runs on a captured frame "
+        "after the die becomes stable. Results remain locked until movement is detected."
     )
-
-    class CameraProcessor(VideoProcessorBase):
-
-        STABLE_FRAME_LIMIT = 3
-        STABLE_MOVEMENT_PX = 3.0
-        UNLOCK_MOVEMENT_FRAMES = 3
-
-        def __init__(self):
-
-            self.tracker = DiceTracker(
-                max_distance=100,
-                max_missing=8
-            )
-
-            self.lock = threading.Lock()
-
-            self.previous_centers = {}
-            self.previous_boxes = {}
-            self.stable_frames = {}
-            self.face_results = {}
-
-            self.locked_centers = {}
-            self.movement_breaks = {}
-
-            self.dice_count = 0
-            self.tracked_count = 0
-            self.detection_status = "CAMERA STARTING"
-
-            self.reset_requested = False
-
-            self.frame_width = 0
-            self.frame_height = 0
-
-            self.fps = 0.0
-            self.previous_frame_time = None
-            self.exposure_gamma = 1.0
-
-        def get_snapshot(self):
-            """Returns a thread-safe copy of current locked live results."""
-            with self.lock:
-                items = []
-                for track_id in sorted(self.face_results.keys()):
-                    res = self.face_results[track_id]
-                    items.append({
-                        "id": track_id,
-                        "face": res.get("face"),
-                        "confidence": res.get("confidence", 0.0),
-                        "status": res.get("status", "UNCERTAIN")
-                    })
-                return {
-                    "dice_count": self.dice_count,
-                    "tracked_count": self.tracked_count,
-                    "status": self.detection_status,
-                    "fps": self.fps,
-                    "items": items
-                }
-
-        def recv(self, frame):
-
-            image = frame.to_ndarray(format="bgr24")
-            image, self.exposure_gamma = auto_brightness_correction(
-                image,
-                self.exposure_gamma
-            )
-
-            self.frame_height, self.frame_width = image.shape[:2]
-
-            current_time = time.perf_counter()
-
-            if self.previous_frame_time is not None:
-                elapsed = current_time - self.previous_frame_time
-                if elapsed > 0:
-                    instant_fps = 1.0 / elapsed
-                    if self.fps == 0:
-                        self.fps = instant_fps
-                    else:
-                        self.fps = self.fps * 0.8 + instant_fps * 0.2
-
-            self.previous_frame_time = current_time
-
-            detections = detect_dice_in_frame(image)
-
-            with self.lock:
-
-                if self.reset_requested:
-                    self.tracker = DiceTracker(
-                        max_distance=100,
-                        max_missing=8
-                    )
-                    self.previous_centers.clear()
-                    self.previous_boxes.clear()
-                    self.stable_frames.clear()
-                    self.face_results.clear()
-                    self.locked_centers.clear()
-                    self.movement_breaks.clear()
-                    self.dice_count = 0
-                    self.tracked_count = 0
-                    self.reset_requested = False
-
-                tracks = self.tracker.update(detections)
-
-                self.dice_count = len(detections)
-                self.detection_status = (
-                    "DICE DETECTED"
-                    if self.dice_count > 0
-                    else "SEARCHING FOR DICE"
-                )
-
-                active_track_ids = set(tracks.keys())
-
-                state_dicts = (
-                    self.previous_centers,
-                    self.previous_boxes,
-                    self.stable_frames,
-                    self.face_results,
-                    self.locked_centers,
-                    self.movement_breaks
-                )
-
-                for track_id in list(self.previous_centers.keys()):
-                    if track_id not in active_track_ids:
-                        for state in state_dicts:
-                            state.pop(track_id, None)
-
-                for track_id in list(self.face_results.keys()):
-                    if track_id not in active_track_ids:
-                        for state in state_dicts:
-                            state.pop(track_id, None)
-
-                for track_id, track in tracks.items():
-
-                    if track["missing"] > 0:
-                        continue
-
-                    x, y, w, h = map(int, track["bbox"])
-
-                    center = (
-                        float(track["center"][0]),
-                        float(track["center"][1])
-                    )
-
-                    x1 = max(0, x)
-                    y1 = max(0, y)
-                    x2 = min(image.shape[1], x + w)
-                    y2 = min(image.shape[0], y + h)
-
-                    if track_id in self.face_results:
-
-                        locked_center = self.locked_centers.get(
-                            track_id,
-                            center
-                        )
-
-                        displacement = (
-                            (center[0] - locked_center[0]) ** 2
-                            + (center[1] - locked_center[1]) ** 2
-                        ) ** 0.5
-
-                        unlock_distance = max(
-                            12.0,
-                            0.15 * max(w, h)
-                        )
-
-                        if displacement > unlock_distance:
-                            self.movement_breaks[track_id] = (
-                                self.movement_breaks.get(track_id, 0) + 1
-                            )
-                        else:
-                            self.movement_breaks[track_id] = 0
-
-                        if (
-                            self.movement_breaks.get(track_id, 0)
-                            >= self.UNLOCK_MOVEMENT_FRAMES
-                        ):
-                            self.face_results.pop(track_id, None)
-                            self.locked_centers.pop(track_id, None)
-                            self.movement_breaks[track_id] = 0
-                            self.stable_frames[track_id] = 0
-                            self.previous_centers[track_id] = center
-                            self.previous_boxes[track_id] = (w, h)
-
-                    if track_id not in self.face_results:
-
-                        previous = self.previous_centers.get(track_id)
-                        previous_box = self.previous_boxes.get(track_id)
-
-                        if previous is None:
-                            self.stable_frames[track_id] = 0
-                        else:
-                            movement = (
-                                (center[0] - previous[0]) ** 2
-                                + (center[1] - previous[1]) ** 2
-                            ) ** 0.5
-
-                            size_stable = True
-                            if previous_box is not None:
-                                old_w, old_h = previous_box
-                                width_change = abs(w - old_w) / max(old_w, 1)
-                                height_change = abs(h - old_h) / max(old_h, 1)
-                                size_stable = (
-                                    width_change <= 0.08
-                                    and height_change <= 0.08
-                                )
-
-                            if (
-                                movement <= self.STABLE_MOVEMENT_PX
-                                and size_stable
-                            ):
-                                self.stable_frames[track_id] = (
-                                    self.stable_frames.get(track_id, 0) + 1
-                                )
-                            else:
-                                self.stable_frames[track_id] = 0
-
-                        self.previous_centers[track_id] = center
-                        self.previous_boxes[track_id] = (w, h)
-
-                        if (
-                            self.stable_frames.get(track_id, 0)
-                            >= self.STABLE_FRAME_LIMIT
-                        ):
-                            if x2 > x1 and y2 > y1:
-                                captured_crop = image[y1:y2, x1:x2].copy()
-
-                                if captured_crop.size > 0:
-                                    try:
-                                        resized_crop = cv2.resize(
-                                            captured_crop,
-                                            (240, 240),
-                                            interpolation=cv2.INTER_AREA
-                                        )
-
-                                        debug_dir = ROOT / "results" / "live_crops"
-                                        debug_dir.mkdir(parents=True, exist_ok=True)
-
-                                        crop_path = debug_dir / f"die_{track_id}.jpg"
-                                        cv2.imwrite(str(crop_path), resized_crop)
-
-                                        result = recognize_face(resized_crop)
-
-                                        self.face_results[track_id] = result
-                                        self.locked_centers[track_id] = center
-                                        self.movement_breaks[track_id] = 0
-
-                                    except Exception as error:
-                                        print(
-                                            f"Recognition error for die "
-                                            f"{track_id}: {error}"
-                                        )
-                                        self.face_results[track_id] = {
-                                            "face": None,
-                                            "confidence": 0.0,
-                                            "status": "UNCERTAIN"
-                                        }
-                                        self.locked_centers[track_id] = center
-                                        self.movement_breaks[track_id] = 0
-
-                    label = f"Die ID: {track_id}"
-                    box_color = (0, 200, 255)
-
-                    if track_id in self.face_results:
-                        face = self.face_results[track_id].get("face")
-                        if face is not None:
-                            label += f" | Face: {face} | LOCKED"
-                            box_color = (0, 255, 0)
-                        else:
-                            label += " | Uncertain | LOCKED"
-                            box_color = (0, 140, 255)
-                    elif (
-                        self.stable_frames.get(track_id, 0)
-                        >= self.STABLE_FRAME_LIMIT
-                    ):
-                        label += " | Capturing"
-                    else:
-                        label += (
-                            f" | Stabilizing "
-                            f"{self.stable_frames.get(track_id, 0)}"
-                            f"/{self.STABLE_FRAME_LIMIT}"
-                        )
-
-                    cv2.rectangle(
-                        image,
-                        (x1, y1),
-                        (x2, y2),
-                        box_color,
-                        2
-                    )
-
-                    cv2.putText(
-                        image,
-                        label,
-                        (x1, max(25, y1 - 10)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.5,
-                        box_color,
-                        2
-                    )
-
-                recognized_faces = [
-                    result["face"]
-                    for result in self.face_results.values()
-                    if result.get("face") is not None
-                ]
-
-                frequencies = Counter(recognized_faces)
-
-                self.tracked_count = sum(
-                    1
-                    for track in tracks.values()
-                    if track["missing"] == 0
-                )
-
-                recognized_count = len(recognized_faces)
-
-                if frequencies:
-                    highest_frequency = max(frequencies.values())
-                    most_frequent_faces = [
-                        face
-                        for face, count in frequencies.items()
-                        if count == highest_frequency
-                    ]
-                    most_frequent_text = (
-                        "Most frequent: "
-                        + ", ".join(map(str, sorted(most_frequent_faces)))
-                    )
-                else:
-                    most_frequent_text = "Most frequent: Waiting..."
-
-                overlay_items = [
-                    (
-                        f"Dice detected: {self.dice_count}",
-                        (20, 35),
-                        0.7,
-                        (0, 255, 255)
-                    ),
-                    (
-                        f"Tracked dice: {self.tracked_count}",
-                        (20, 70),
-                        0.7,
-                        (255, 255, 0)
-                    ),
-                    (
-                        f"Recognized faces: {recognized_count}",
-                        (20, 105),
-                        0.7,
-                        (0, 255, 0)
-                    ),
-                    (
-                        "Face frequency: " + " | ".join(
-                            f"{face}:{frequencies.get(face, 0)}"
-                            for face in range(1, 7)
-                        ),
-                        (20, 140),
-                        0.55,
-                        (255, 255, 255)
-                    ),
-                    (
-                        most_frequent_text,
-                        (20, 175),
-                        0.65,
-                        (0, 255, 0)
-                    ),
-                    (
-                        f"Resolution: {self.frame_width}x{self.frame_height}",
-                        (20, 210),
-                        0.6,
-                        (255, 200, 0)
-                    ),
-                    (
-                        self.detection_status,
-                        (20, 245),
-                        0.7,
-                        (0, 255, 0) if self.dice_count > 0 else (0, 0, 255)
-                    ),
-                    (
-                        f"Processing FPS: {self.fps:.1f}",
-                        (20, 280),
-                        0.7,
-                        (255, 200, 0)
-                    ),
-                    (
-                        f"Brightness correction: {self.exposure_gamma:.2f}",
-                        (20, 315),
-                        0.6,
-                        (255, 200, 0)
-                    ),
-                ]
-
-                for overlay_text, position, scale, color in overlay_items:
-                    cv2.putText(
-                        image,
-                        overlay_text,
-                        position,
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        scale,
-                        color,
-                        2
-                    )
-
-            return av.VideoFrame.from_ndarray(image, format="bgr24")
 
     ctx = webrtc_streamer(
         key=f"dice-live-recognition-{facing_mode}",
         video_processor_factory=CameraProcessor,
-        rtc_configuration={
-            "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
-        },
+        rtc_configuration=RTC_CONFIG,
         media_stream_constraints={
             "video": {
-                "facingMode": facing_mode,
+                "facingMode": {"ideal": facing_mode},
                 "width": {"ideal": 640},
                 "height": {"ideal": 480},
-                "frameRate": {"ideal": 15, "max": 15}
             },
-            "audio": False
+            "audio": False,
         },
-        async_processing=True
+        async_processing=True,
     )
 
     st.divider()
@@ -856,11 +755,7 @@ elif page == "Live Camera":
     ctrl1, ctrl2, ctrl3 = st.columns(3)
 
     with ctrl1:
-        if st.button(
-            "🔄 Reset Tracking",
-            type="secondary",
-            use_container_width=True
-        ):
+        if st.button("🔄 Reset Tracking", type="secondary", use_container_width=True):
             if ctx.video_processor is not None:
                 with ctx.video_processor.lock:
                     ctx.video_processor.reset_requested = True
@@ -869,31 +764,20 @@ elif page == "Live Camera":
                 st.warning("Start the camera first.")
 
     with ctrl2:
-        if st.button(
-            "📊 Refresh Live Summary",
-            use_container_width=True
-        ):
+        if st.button("📊 Refresh Live Summary", use_container_width=True):
             if ctx.video_processor is not None:
-                st.session_state["live_snapshot"] = (
-                    ctx.video_processor.get_snapshot()
-                )
+                st.session_state["live_snapshot"] = ctx.video_processor.get_snapshot()
             else:
                 st.warning("Start the camera first.")
 
     with ctrl3:
-        if st.button(
-            "💾 Save Roll to History",
-            type="primary",
-            use_container_width=True
-        ):
+        if st.button("💾 Save Roll to History", type="primary", use_container_width=True):
             if ctx.video_processor is not None:
                 snap = ctx.video_processor.get_snapshot()
                 st.session_state["live_snapshot"] = snap
                 items = snap["items"]
                 if items:
-                    valid_faces = [
-                        d["face"] for d in items if d["face"] is not None
-                    ]
+                    valid_faces = [d["face"] for d in items if d["face"] is not None]
                     save_analysis_record(
                         source="Live Camera",
                         total_dice=len(items),
@@ -928,9 +812,7 @@ elif page == "Live Camera":
                 with cols[idx % len(cols)]:
                     st.markdown(f"**Die ID: {item['id']}**")
                     if item["face"] is not None:
-                        st.success(
-                            f"Face: {item['face']} ({item['confidence']:.2f})"
-                        )
+                        st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
                     else:
                         st.warning("Uncertain")
 
@@ -940,7 +822,6 @@ elif page == "Live Camera":
 # ---------------- CUP PHYSICS PREDICTOR ----------------
 
 elif page == "Cup Physics Predictor":
-
     st.header("🔮 Opaque Cup Physics Predictor (1–6 Dice)")
     st.write(
         "Predict the common pip count, face combination, and total sum inside an opaque cup "
@@ -959,132 +840,23 @@ elif page == "Cup Physics Predictor":
             "Monte Carlo Rollouts", min_value=10, max_value=100, value=40, step=10
         )
 
-    class CupShakeProcessor(VideoProcessorBase):
-        def __init__(self):
-            self.lock = threading.Lock()
-            self.tracker = CupMotionTracker(
-                cup_diameter_m=cup_diameter_cm / 100.0,
-                focal_length_px=focal_length_px,
-            )
-            self.mode = "IDLE"
-            self.initial_faces = [1]
-            self.verified_faces = []
-            self.calibrate_requested = False
-            self.reset_requested = False
-            self.start_time = None
-            self.exposure_gamma = 1.0
-
-        def get_state(self):
-            with self.lock:
-                return {
-                    "mode": self.mode,
-                    "initial_faces": list(self.initial_faces),
-                    "verified_faces": list(self.verified_faces),
-                    "trajectory": list(self.tracker.trajectory),
-                    "has_color": self.tracker.reference_hsv is not None,
-                }
-
-        def recv(self, frame):
-            image = frame.to_ndarray(format="bgr24")
-            image, self.exposure_gamma = auto_brightness_correction(
-                image, self.exposure_gamma
-            )
-            h, w = image.shape[:2]
-
-            with self.lock:
-                if self.reset_requested:
-                    self.tracker = CupMotionTracker(
-                        cup_diameter_m=cup_diameter_cm / 100.0,
-                        focal_length_px=focal_length_px,
-                    )
-                    self.mode = "IDLE"
-                    self.verified_faces = []
-                    self.start_time = None
-                    self.reset_requested = False
-
-                roi_w, roi_h = int(w * 0.22), int(h * 0.32)
-                rx1, ry1 = (w - roi_w) // 2, (h - roi_h) // 2
-
-                if self.calibrate_requested:
-                    self.tracker.calibrate_cup_color(image, (rx1, ry1, roi_w, roi_h))
-                    self.calibrate_requested = False
-
-                if self.mode in ("PRE_SHAKE", "POST_LIFT"):
-                    detections = sorted(detect_dice_in_frame(image), key=lambda b: b[0])[:6]
-                    scanned = []
-                    for (dx, dy, dw, dh) in detections:
-                        crop = image[max(0, dy):min(h, dy + dh), max(0, dx):min(w, dx + dw)]
-                        res = recognize_face(crop)
-                        cv2.rectangle(image, (dx, dy), (dx + dw, dy + dh), (0, 255, 0), 2)
-                        if res.get("status") == "VALIDATED" and res.get("face") is not None:
-                            face_val = int(res["face"])
-                            scanned.append(face_val)
-                            cv2.putText(
-                                image,
-                                f"Face: {face_val}",
-                                (dx, max(25, dy - 10)),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                0.65,
-                                (0, 255, 0),
-                                2,
-                            )
-                    if scanned:
-                        if self.mode == "PRE_SHAKE":
-                            self.initial_faces = scanned
-                        else:
-                            self.verified_faces = scanned
-
-                elif self.mode == "TRACKING_SHAKE":
-                    now = time.perf_counter()
-                    if self.start_time is None:
-                        self.start_time = now
-                    pose = self.tracker.track_frame(image, now - self.start_time)
-                    if pose is not None:
-                        bx, by, bw, bh = pose["bbox"]
-                        z_cm = pose["pos"][1] * 100.0
-                        cv2.rectangle(image, (bx, by), (bx + bw, by + bh), (255, 180, 0), 2)
-                        cv2.putText(
-                            image,
-                            f"Cup Tracked | Dist: {z_cm:.1f} cm | Pts: {len(self.tracker.trajectory)}",
-                            (bx, max(25, by - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (255, 180, 0),
-                            2,
-                        )
-                else:
-                    cv2.rectangle(image, (rx1, ry1), (rx1 + roi_w, ry1 + roi_h), (200, 200, 200), 1)
-
-                faces_label = ", ".join(map(str, self.initial_faces))
-                cv2.putText(
-                    image,
-                    f"Stage: {self.mode} | Dice ({len(self.initial_faces)}): [{faces_label}]",
-                    (20, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (0, 255, 255),
-                    2,
-                )
-
-            return av.VideoFrame.from_ndarray(image, format="bgr24")
-
     ctx_phys = webrtc_streamer(
         key=f"cup-physics-predictor-{facing_mode}",
         video_processor_factory=CupShakeProcessor,
-        rtc_configuration={
-            "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
-        },
+        rtc_configuration=RTC_CONFIG,
         media_stream_constraints={
             "video": {
-                "facingMode": facing_mode,
+                "facingMode": {"ideal": facing_mode},
                 "width": {"ideal": 640},
                 "height": {"ideal": 480},
-                "frameRate": {"ideal": 30, "max": 30},
             },
             "audio": False,
         },
         async_processing=True,
     )
+
+    if ctx_phys.video_processor is not None:
+        ctx_phys.video_processor.update_calibration(cup_diameter_cm, focal_length_px)
 
     st.divider()
     st.subheader("Dice Setup (Min 1 – Max 6 Dice)")
@@ -1230,9 +1002,7 @@ elif page == "Cup Physics Predictor":
 # ---------------- HISTORY ----------------
 
 elif page == "Analysis History":
-
     st.header("Analysis History")
-
     history_df = load_analysis_history()
 
     if history_df.empty:
@@ -1255,14 +1025,9 @@ elif page == "Analysis History":
         h2.metric("Total Dice", int(filtered_df["total_dice"].sum()))
         h3.metric("Validated Faces", int(filtered_df["validated_dice"].sum()))
 
-        st.dataframe(
-            filtered_df,
-            use_container_width=True,
-            hide_index=True
-        )
+        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
 
         col_dl, col_clr = st.columns([3, 1])
-
         with col_dl:
             csv_data = filtered_df.to_csv(index=False).encode("utf-8")
             st.download_button(
@@ -1271,7 +1036,6 @@ elif page == "Analysis History":
                 file_name="dice_analysis_history.csv",
                 mime="text/csv"
             )
-
         with col_clr:
             if st.button("🗑️ Clear History", use_container_width=True):
                 if HISTORY_CSV.exists():
@@ -1282,9 +1046,7 @@ elif page == "Analysis History":
 # ---------------- ABOUT ----------------
 
 elif page == "About Project":
-
     st.header("About AI Dice Analyzer")
-
     st.write(
         """
         AI Dice Analyzer is a computer vision and rigid-body physics application.
@@ -1299,7 +1061,4 @@ elif page == "About Project":
         - Persistent roll history and statistics.
         """
     )
-
-    st.caption(
-        "Built using Python, OpenCV, NumPy, and Streamlit."
-    )
+    st.caption("Built using Python, OpenCV, NumPy, and Streamlit.")
