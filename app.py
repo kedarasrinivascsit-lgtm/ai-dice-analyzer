@@ -11,7 +11,7 @@ import csv
 from datetime import datetime
 from pathlib import Path
 from collections import Counter
-from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, WebRtcMode
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -46,9 +46,24 @@ RTC_CONFIG = {
     "iceServers": [
         {"urls": ["stun:stun.l.google.com:19302"]},
         {"urls": ["stun:stun1.l.google.com:19302"]},
-        {"urls": ["stun:stun2.l.google.com:19302"]},
+        {
+            "urls": [
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:443",
+                "turn:openrelay.metered.ca:443?transport=tcp",
+            ],
+            "username": "openrelayproject",
+            "credential": "openrelayproject",
+        },
     ],
     "iceCandidatePoolSize": 10,
+}
+
+VIDEO_HTML_ATTRS = {
+    "autoPlay": True,
+    "controls": False,
+    "muted": True,
+    "playsInline": True,
 }
 
 
@@ -152,7 +167,7 @@ def render_frequency_section(recognized_faces, key_prefix="freq"):
         st.warning("No faces were confidently recognized.")
 
 
-# ---------------- BRIGHTNESS CORRECTION ----------------
+# ---------------- BRIGHTNESS & FRAME ANALYSIS HELPERS ----------------
 
 def auto_brightness_correction(frame, previous_gamma=1.0):
     if frame is None or frame.size == 0:
@@ -186,6 +201,100 @@ def auto_brightness_correction(frame, previous_gamma=1.0):
     return corrected, gamma
 
 
+def analyze_single_bgr_frame(bgr_image, max_dice=12):
+    """Detects and recognizes dice on a single BGR frame (used by Mobile Camera mode)."""
+    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
+    annotated = corrected.copy()
+    h, w = annotated.shape[:2]
+
+    detections = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))[:max_dice]
+    items = []
+
+    for idx, (dx, dy, dw, dh) in enumerate(detections, start=1):
+        x1, y1 = max(0, dx), max(0, dy)
+        x2, y2 = min(w, dx + dw), min(h, dy + dh)
+        crop = corrected[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+
+        resized = cv2.resize(crop, (240, 240), interpolation=cv2.INTER_AREA)
+        res = recognize_face(resized)
+        face = res.get("face")
+        conf = float(res.get("confidence", 0.0))
+
+        color = (0, 255, 0) if face is not None else (0, 140, 255)
+        label = f"#{idx}: Face {face} ({conf:.2f})" if face is not None else f"#{idx}: Uncertain"
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3)
+        cv2.putText(
+            annotated, label, (x1, max(28, y1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2
+        )
+
+        items.append({
+            "id": idx,
+            "face": int(face) if face is not None else None,
+            "confidence": conf,
+            "status": res.get("status", "UNCERTAIN"),
+        })
+
+    return annotated, items
+
+
+def process_cup_shake_video(video_path, initial_faces, cup_diameter_cm, focal_length_px, num_sims):
+    """Tracks the opaque cup across a mobile-recorded video and predicts the dice roll."""
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 1.0 or fps > 120.0:
+        fps = 30.0
+
+    tracker = CupMotionTracker(
+        cup_diameter_m=cup_diameter_cm / 100.0,
+        focal_length_px=float(focal_length_px),
+    )
+
+    gamma = 1.0
+    frame_idx = 0
+    calibrated = False
+    preview_frame = None
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        # Downscale 1080p/4K phone videos to 640px width for fast processing
+        fh, fw = frame.shape[:2]
+        if fw > 640:
+            scale = 640.0 / fw
+            frame = cv2.resize(frame, (640, int(fh * scale)), interpolation=cv2.INTER_AREA)
+
+        frame, gamma = auto_brightness_correction(frame, gamma)
+        h, w = frame.shape[:2]
+
+        if not calibrated:
+            roi_w, roi_h = int(w * 0.28), int(h * 0.36)
+            rx1, ry1 = (w - roi_w) // 2, (h - roi_h) // 2
+            tracker.calibrate_cup_color(frame, (rx1, ry1, roi_w, roi_h))
+            calibrated = True
+
+        pose = tracker.track_frame(frame, frame_idx / fps)
+        if pose is not None:
+            bx, by, bw, bh = pose["bbox"]
+            cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (255, 180, 0), 2)
+            preview_frame = frame.copy()
+
+        frame_idx += 1
+
+    cap.release()
+
+    pred = predict_roll_from_trajectory(
+        trajectory=tracker.trajectory,
+        initial_top_faces=initial_faces,
+        num_simulations=num_sims,
+    )
+    return pred, len(tracker.trajectory), preview_frame
+
+
 # ---------------- TOP-LEVEL WEBRTC VIDEO PROCESSORS ----------------
 
 class CameraProcessor(VideoProcessorBase):
@@ -206,8 +315,6 @@ class CameraProcessor(VideoProcessorBase):
         self.tracked_count = 0
         self.detection_status = "CAMERA STARTING"
         self.reset_requested = False
-        self.frame_width = 0
-        self.frame_height = 0
         self.fps = 0.0
         self.previous_frame_time = None
         self.exposure_gamma = 1.0
@@ -234,7 +341,6 @@ class CameraProcessor(VideoProcessorBase):
     def recv(self, frame):
         image = frame.to_ndarray(format="bgr24")
         image, self.exposure_gamma = auto_brightness_correction(image, self.exposure_gamma)
-        self.frame_height, self.frame_width = image.shape[:2]
 
         current_time = time.perf_counter()
         if self.previous_frame_time is not None:
@@ -396,29 +502,13 @@ class CameraProcessor(VideoProcessorBase):
             frequencies = Counter(recognized_faces)
             self.tracked_count = sum(1 for track in tracks.values() if track["missing"] == 0)
 
-            if frequencies:
-                highest_frequency = max(frequencies.values())
-                most_frequent_faces = [
-                    face for face, count in frequencies.items() if count == highest_frequency
-                ]
-                most_frequent_text = "Most frequent: " + ", ".join(map(str, sorted(most_frequent_faces)))
-            else:
-                most_frequent_text = "Most frequent: Waiting..."
-
             overlay_items = [
-                (f"Dice detected: {self.dice_count}", (20, 35), 0.7, (0, 255, 255)),
-                (f"Tracked dice: {self.tracked_count}", (20, 70), 0.7, (255, 255, 0)),
-                (f"Recognized faces: {len(recognized_faces)}", (20, 105), 0.7, (0, 255, 0)),
+                (f"Dice: {self.dice_count} | Valid: {len(recognized_faces)}", (15, 32), 0.7, (0, 255, 255)),
                 (
-                    "Face frequency: " + " | ".join(f"{face}:{frequencies.get(face, 0)}" for face in range(1, 7)),
-                    (20, 140), 0.55, (255, 255, 255)
+                    "Freq: " + " ".join(f"{f}:{frequencies.get(f, 0)}" for f in range(1, 7)),
+                    (15, 65), 0.55, (255, 255, 255)
                 ),
-                (most_frequent_text, (20, 175), 0.65, (0, 255, 0)),
-                (
-                    self.detection_status, (20, 210), 0.7,
-                    (0, 255, 0) if self.dice_count > 0 else (0, 0, 255)
-                ),
-                (f"FPS: {self.fps:.1f}", (20, 245), 0.65, (255, 200, 0)),
+                (f"{self.detection_status} ({self.fps:.1f} FPS)", (15, 98), 0.65, (0, 255, 0)),
             ]
 
             for overlay_text, position, scale, color in overlay_items:
@@ -533,39 +623,65 @@ class CupShakeProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(image, format="bgr24")
 
 
-# ---------------- PAGE CONFIGURATION ----------------
+# ---------------- PAGE CONFIGURATION & MOBILE UI ----------------
 
 st.set_page_config(
     page_title="AI Dice Analyzer",
     page_icon="🎲",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+st.markdown(
+    """
+    <style>
+    @media (max-width: 768px) {
+        .block-container {
+            padding-top: 1rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+        }
+        h1 { font-size: 1.55rem !important; }
+        h2 { font-size: 1.25rem !important; }
+        h3 { font-size: 1.05rem !important; }
+        .stButton > button {
+            min-height: 46px !important;
+            font-size: 0.95rem !important;
+        }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 st.title("🎲 AI DICE ANALYZER")
-st.markdown("### Intelligent Multiple Dice Detection, Tracking, and Physics Prediction")
 
-st.sidebar.title("Navigation")
-page = st.sidebar.radio(
-    "Select Page",
-    [
-        "Dashboard",
-        "Analyze Dice",
-        "Live Camera",
-        "Cup Physics Predictor",
-        "Analysis History",
-        "About Project"
-    ]
+NAV_PAGES = [
+    "Dashboard",
+    "Analyze Dice",
+    "Live Camera",
+    "Cup Physics Predictor",
+    "Analysis History",
+    "About Project",
+]
+
+# Top mobile-friendly horizontal navigation (no need to open collapsed sidebar on phones)
+page = st.radio(
+    "Navigate",
+    NAV_PAGES,
+    horizontal=True,
+    label_visibility="collapsed",
 )
 
-st.sidebar.divider()
-st.sidebar.subheader("📱 Mobile / Camera Settings")
+st.sidebar.title("Camera & Display Settings")
 camera_choice = st.sidebar.radio(
-    "Camera Lens",
+    "WebRTC Camera Lens",
     ["Rear Camera (Back)", "Front Camera (Selfie)"],
     index=0,
-    help="Use Rear Camera when pointing your phone at dice or an opaque cup 1–2 feet away."
 )
 facing_mode = "environment" if "Rear" in camera_choice else "user"
+
+st.divider()
 
 
 # ---------------- DASHBOARD ----------------
@@ -577,7 +693,7 @@ if page == "Dashboard":
     col1.metric("Detection Engine", "Ready")
     col2.metric("Face Recognition", "Ready")
     col3.metric("Physics Predictor", "Ready")
-    col4.metric("Application", "Active")
+    col4.metric("Mobile Interface", "Active")
 
     st.divider()
     history_df = load_analysis_history()
@@ -625,8 +741,8 @@ if page == "Dashboard":
             "for 1 to 6 dice using 3D motion tracking and rigid-body physics simulation."
         )
         st.info(
-            "No saved analysis history yet. Use **Analyze Dice**, **Live Camera**, "
-            "or **Cup Physics Predictor** to run your first analysis."
+            "On a phone, open **Live Camera** or **Cup Physics Predictor** and use "
+            "**📱 Mobile Camera (Instant Rear Cam)** for instant, disconnect-free capture."
         )
 
 
@@ -728,105 +844,132 @@ elif page == "Analyze Dice":
 # ---------------- LIVE CAMERA ----------------
 
 elif page == "Live Camera":
-    st.header("Live Dice Tracking and Recognition")
-    st.write(
-        "Dice are tracked continuously. Face recognition runs on a captured frame "
-        "after the die becomes stable. Results remain locked until movement is detected."
+    st.header("Live Dice Recognition")
+
+    cam_engine = st.radio(
+        "Camera Interface",
+        [
+            "📱 Mobile Camera (Instant Rear Cam — Recommended on Phone)",
+            "📡 Live WebRTC Stream (Desktop / Wi-Fi)",
+        ],
+        horizontal=True,
     )
 
-    ctx = webrtc_streamer(
-        key=f"dice-live-recognition-{facing_mode}",
-        video_processor_factory=CameraProcessor,
-        rtc_configuration=RTC_CONFIG,
-        media_stream_constraints={
-            "video": {
-                "facingMode": {"ideal": facing_mode},
-                "width": {"ideal": 640},
-                "height": {"ideal": 480},
-            },
-            "audio": False,
-        },
-        async_processing=True,
-    )
+    if "Mobile Camera" in cam_engine:
+        st.info(
+            "Tap **Take Photo** below to open your phone's rear camera directly over HTTPS. "
+            "Works reliably on mobile data and Wi-Fi without WebRTC drops."
+        )
 
-    st.divider()
-    st.subheader("Camera Controls & Live Roll Snapshot")
+        mobile_photo = st.camera_input("Point rear camera at dice and capture")
 
-    ctrl1, ctrl2, ctrl3 = st.columns(3)
+        if mobile_photo is not None:
+            img_bytes = mobile_photo.getvalue()
+            bgr = cv2.imdecode(np.frombuffer(img_bytes, np.uint8), cv2.IMREAD_COLOR)
 
-    with ctrl1:
-        if st.button("🔄 Reset Tracking", type="secondary", use_container_width=True):
-            if ctx.video_processor is not None:
-                with ctx.video_processor.lock:
-                    ctx.video_processor.reset_requested = True
-                st.success("Tracking reset requested.")
-            else:
-                st.warning("Start the camera first.")
+            if bgr is not None:
+                annotated_bgr, items = analyze_single_bgr_frame(bgr)
+                st.image(
+                    cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB),
+                    caption="Detected & Recognized Dice",
+                    use_container_width=True,
+                )
 
-    with ctrl2:
-        if st.button("📊 Refresh Live Summary", use_container_width=True):
-            if ctx.video_processor is not None:
-                st.session_state["live_snapshot"] = ctx.video_processor.get_snapshot()
-            else:
-                st.warning("Start the camera first.")
+                valid_faces = [d["face"] for d in items if d["face"] is not None]
+                uncertain_cnt = len(items) - len(valid_faces)
 
-    with ctrl3:
-        if st.button("💾 Save Roll to History", type="primary", use_container_width=True):
-            if ctx.video_processor is not None:
-                snap = ctx.video_processor.get_snapshot()
-                st.session_state["live_snapshot"] = snap
-                items = snap["items"]
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Dice Detected", len(items))
+                m2.metric("Validated Faces", len(valid_faces))
+                m3.metric("Uncertain Faces", uncertain_cnt)
+
                 if items:
-                    valid_faces = [d["face"] for d in items if d["face"] is not None]
-                    save_analysis_record(
-                        source="Live Camera",
-                        total_dice=len(items),
-                        recognized_faces=valid_faces
-                    )
-                    st.success(
-                        f"Saved roll ({len(valid_faces)} validated, "
-                        f"{len(items) - len(valid_faces)} uncertain) to history!"
-                    )
+                    render_frequency_section(valid_faces, key_prefix="mobile_cam")
+                    if st.button("💾 Save Mobile Roll to History", type="primary", use_container_width=True):
+                        save_analysis_record(
+                            source="Mobile Camera",
+                            total_dice=len(items),
+                            recognized_faces=valid_faces,
+                        )
+                        st.success("Saved roll to history!")
                 else:
-                    st.warning("No locked dice yet. Wait until dice stabilize.")
-            else:
-                st.warning("Start the camera first.")
+                    st.warning("No dice detected. Move closer (1–2 feet) with good lighting and retake.")
 
-    snapshot = st.session_state.get("live_snapshot")
-    if snapshot is not None:
+    else:
+        lens_choice = st.radio(
+            "Select Lens",
+            ["Rear Camera", "Front Camera"],
+            horizontal=True,
+        )
+        active_facing = "environment" if lens_choice == "Rear Camera" else "user"
+
+        ctx = webrtc_streamer(
+            key=f"dice-live-recognition-{active_facing}",
+            mode=WebRtcMode.SENDRECV,
+            video_processor_factory=CameraProcessor,
+            rtc_configuration=RTC_CONFIG,
+            video_html_attrs=VIDEO_HTML_ATTRS,
+            media_stream_constraints={
+                "video": {
+                    "facingMode": {"ideal": active_facing},
+                    "width": {"ideal": 640},
+                    "height": {"ideal": 480},
+                },
+                "audio": False,
+            },
+            async_processing=True,
+        )
+
         st.divider()
-        st.subheader("Latest Live Session Snapshot")
+        ctrl1, ctrl2, ctrl3 = st.columns(3)
 
-        items = snapshot["items"]
-        valid_faces = [d["face"] for d in items if d["face"] is not None]
-        uncertain_cnt = len(items) - len(valid_faces)
+        with ctrl1:
+            if st.button("🔄 Reset Tracking", type="secondary", use_container_width=True):
+                if ctx.video_processor is not None:
+                    with ctx.video_processor.lock:
+                        ctx.video_processor.reset_requested = True
+                    st.success("Tracking reset.")
+                else:
+                    st.warning("Start the camera first.")
 
-        s1, s2, s3 = st.columns(3)
-        s1.metric("Locked Dice", len(items))
-        s2.metric("Validated Faces", len(valid_faces))
-        s3.metric("Uncertain Faces", uncertain_cnt)
+        with ctrl2:
+            if st.button("📊 Refresh Live Summary", use_container_width=True):
+                if ctx.video_processor is not None:
+                    st.session_state["live_snapshot"] = ctx.video_processor.get_snapshot()
+                else:
+                    st.warning("Start the camera first.")
 
-        if items:
-            cols = st.columns(min(5, max(1, len(items))))
-            for idx, item in enumerate(items):
-                with cols[idx % len(cols)]:
-                    st.markdown(f"**Die ID: {item['id']}**")
-                    if item["face"] is not None:
-                        st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
+        with ctrl3:
+            if st.button("💾 Save Roll to History", type="primary", use_container_width=True):
+                if ctx.video_processor is not None:
+                    snap = ctx.video_processor.get_snapshot()
+                    st.session_state["live_snapshot"] = snap
+                    items = snap["items"]
+                    if items:
+                        valid_faces = [d["face"] for d in items if d["face"] is not None]
+                        save_analysis_record(
+                            source="Live WebRTC Camera",
+                            total_dice=len(items),
+                            recognized_faces=valid_faces
+                        )
+                        st.success("Saved roll to history!")
                     else:
-                        st.warning("Uncertain")
+                        st.warning("No locked dice yet.")
+                else:
+                    st.warning("Start the camera first.")
 
-            render_frequency_section(valid_faces, key_prefix="live")
+        snapshot = st.session_state.get("live_snapshot")
+        if snapshot is not None:
+            items = snapshot["items"]
+            valid_faces = [d["face"] for d in items if d["face"] is not None]
+            if items:
+                render_frequency_section(valid_faces, key_prefix="live_webrtc")
 
 
 # ---------------- CUP PHYSICS PREDICTOR ----------------
 
 elif page == "Cup Physics Predictor":
     st.header("🔮 Opaque Cup Physics Predictor (1–6 Dice)")
-    st.write(
-        "Predict the common pip count, face combination, and total sum inside an opaque cup "
-        "for 1 to 6 dice from 1–2 feet away."
-    )
 
     with st.expander("⚙️ Physical Cup & Camera Calibration (1–2 Feet)", expanded=False):
         cal1, cal2, cal3 = st.columns(3)
@@ -840,46 +983,6 @@ elif page == "Cup Physics Predictor":
             "Monte Carlo Rollouts", min_value=10, max_value=100, value=40, step=10
         )
 
-    ctx_phys = webrtc_streamer(
-        key=f"cup-physics-predictor-{facing_mode}",
-        video_processor_factory=CupShakeProcessor,
-        rtc_configuration=RTC_CONFIG,
-        media_stream_constraints={
-            "video": {
-                "facingMode": {"ideal": facing_mode},
-                "width": {"ideal": 640},
-                "height": {"ideal": 480},
-            },
-            "audio": False,
-        },
-        async_processing=True,
-    )
-
-    if ctx_phys.video_processor is not None:
-        ctx_phys.video_processor.update_calibration(cup_diameter_cm, focal_length_px)
-
-    st.divider()
-    st.subheader("Dice Setup (Min 1 – Max 6 Dice)")
-
-    setup_col1, setup_col2 = st.columns([1, 2])
-    with setup_col1:
-        dice_count_input = st.number_input(
-            "Number of Dice in Cup (1–6)", min_value=1, max_value=6, value=2, step=1
-        )
-    with setup_col2:
-        detected_init = (
-            ctx_phys.video_processor.get_state()["initial_faces"]
-            if ctx_phys.video_processor
-            else [1] * int(dice_count_input)
-        )
-        default_faces_str = ", ".join(
-            map(str, (detected_init + [1] * 6)[: int(dice_count_input)])
-        )
-        manual_faces_str = st.text_input(
-            "Starting Top Faces (auto-filled by Step 1 or edit manually)",
-            value=default_faces_str,
-        )
-
     def _parse_active_faces(raw_text, count):
         vals = []
         for tok in raw_text.replace(",", " ").split():
@@ -889,62 +992,217 @@ elif page == "Cup Physics Predictor":
             vals.append(1)
         return vals[:count]
 
-    active_initial_faces = _parse_active_faces(manual_faces_str, int(dice_count_input))
+    phys_mode = st.radio(
+        "Capture Mode",
+        [
+            "📱 Mobile Camera & Video Mode (Recommended on Phone)",
+            "📡 Live WebRTC Stream Mode (Desktop / Wi-Fi)",
+        ],
+        horizontal=True,
+    )
 
-    st.subheader("4-Step Prediction Workflow")
-    b1, b2, b3, b4, b5 = st.columns(5)
+    if "Mobile Camera" in phys_mode:
+        st.info(
+            "Works on any Android or iOS browser without WebRTC disconnects: "
+            "capture your starting dice, record a 2–4 second cup shake video with your phone camera, "
+            "and view the prediction before lifting the cup."
+        )
 
-    with b1:
-        if st.button("1️⃣ Scan Initial Dice", use_container_width=True):
-            if ctx_phys.video_processor:
-                with ctx_phys.video_processor.lock:
-                    ctx_phys.video_processor.mode = "PRE_SHAKE"
-            else:
-                st.warning("Start the camera first.")
+        # Step 1: Optional photo scan of starting dice
+        init_photo = st.camera_input("1️⃣ Optional: Snap Starting Dice Before Covering with Cup")
+        if init_photo is not None:
+            bgr_init = cv2.imdecode(np.frombuffer(init_photo.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+            if bgr_init is not None:
+                ann_init, init_items = analyze_single_bgr_frame(bgr_init, max_dice=6)
+                scanned_vals = [d["face"] for d in init_items if d["face"] is not None]
+                st.image(cv2.cvtColor(ann_init, cv2.COLOR_BGR2RGB), use_container_width=True)
+                if scanned_vals:
+                    st.session_state["mobile_init_faces"] = scanned_vals
+                    st.success(f"Detected starting top faces: {scanned_vals}")
 
-    with b2:
-        if st.button("🎨 Calibrate Cup Color", use_container_width=True):
-            if ctx_phys.video_processor:
-                with ctx_phys.video_processor.lock:
-                    ctx_phys.video_processor.calibrate_requested = True
-            else:
-                st.warning("Start the camera first.")
+        default_init = st.session_state.get("mobile_init_faces", [1, 1])
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            dice_count_input = st.number_input(
+                "Number of Dice (1–6)",
+                min_value=1,
+                max_value=6,
+                value=min(6, max(1, len(default_init))),
+                step=1,
+            )
+        with c2:
+            padded_default = ", ".join(map(str, (default_init + [1] * 6)[: int(dice_count_input)]))
+            manual_faces_str = st.text_input(
+                "Starting Top Faces (1–6)",
+                value=padded_default,
+            )
 
-    with b3:
-        if st.button("2️⃣ Start Shake Tracking", type="primary", use_container_width=True):
-            if ctx_phys.video_processor:
-                with ctx_phys.video_processor.lock:
-                    ctx_phys.video_processor.initial_faces = active_initial_faces
-                    ctx_phys.video_processor.tracker.trajectory.clear()
-                    ctx_phys.video_processor.start_time = None
-                    ctx_phys.video_processor.mode = "TRACKING_SHAKE"
-            else:
-                st.warning("Start the camera first.")
+        active_initial_faces = _parse_active_faces(manual_faces_str, int(dice_count_input))
 
-    with b4:
-        if st.button("3️⃣ Predict Before Lift", type="primary", use_container_width=True):
-            if ctx_phys.video_processor:
-                with ctx_phys.video_processor.lock:
-                    ctx_phys.video_processor.mode = "IDLE"
-                state = ctx_phys.video_processor.get_state()
-                pred = predict_roll_from_trajectory(
-                    trajectory=state["trajectory"],
-                    initial_top_faces=active_initial_faces,
-                    num_simulations=num_sims,
-                )
-                st.session_state["physics_prediction"] = pred
-                st.session_state["physics_initial"] = active_initial_faces
-            else:
-                st.warning("Start the camera first.")
+        # Step 2: Record shake video with native phone camera
+        shake_video = st.file_uploader(
+            "2️⃣ Record / Select 2–4s Cup Shake Video (hold cup centered at 1–2 feet)",
+            type=["mp4", "mov", "avi", "webm", "mkv"],
+        )
 
-    with b5:
-        if st.button("4️⃣ Lift & Verify", use_container_width=True):
-            if ctx_phys.video_processor:
-                with ctx_phys.video_processor.lock:
-                    ctx_phys.video_processor.mode = "POST_LIFT"
-            else:
-                st.warning("Start the camera first.")
+        if shake_video is not None:
+            if st.button("3️⃣ Track Shake & Predict Before Lift", type="primary", use_container_width=True):
+                tmp_vid = None
+                with st.spinner("Tracking 3D cup trajectory and running rigid-body physics..."):
+                    try:
+                        suffix = Path(shake_video.name).suffix or ".mp4"
+                        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                            tf.write(shake_video.getvalue())
+                            tmp_vid = tf.name
 
+                        pred, pts_count, tracked_preview = process_cup_shake_video(
+                            video_path=tmp_vid,
+                            initial_faces=active_initial_faces,
+                            cup_diameter_cm=cup_diameter_cm,
+                            focal_length_px=focal_length_px,
+                            num_sims=num_sims,
+                        )
+                        st.session_state["physics_prediction"] = pred
+                        st.session_state["physics_initial"] = active_initial_faces
+                        st.session_state["tracked_pts"] = pts_count
+                        if tracked_preview is not None:
+                            st.session_state["tracked_preview"] = cv2.cvtColor(
+                                tracked_preview, cv2.COLOR_BGR2RGB
+                            )
+                    finally:
+                        if tmp_vid and Path(tmp_vid).exists():
+                            Path(tmp_vid).unlink()
+
+        if st.session_state.get("tracked_preview") is not None:
+            st.image(
+                st.session_state["tracked_preview"],
+                caption=f"Tracked Cup Frame ({st.session_state.get('tracked_pts', 0)} trajectory points)",
+                use_container_width=True,
+            )
+
+        # Step 4: Lift & Verify with phone camera
+        verify_photo = st.camera_input("4️⃣ Lift Cup & Snap Final Dice to Verify")
+        if verify_photo is not None:
+            bgr_ver = cv2.imdecode(np.frombuffer(verify_photo.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+            if bgr_ver is not None:
+                ann_ver, ver_items = analyze_single_bgr_frame(bgr_ver, max_dice=6)
+                st.image(cv2.cvtColor(ann_ver, cv2.COLOR_BGR2RGB), use_container_width=True)
+                actual_list = sorted([d["face"] for d in ver_items if d["face"] is not None])
+                if actual_list:
+                    actual_common = Counter(actual_list).most_common(1)[0][0]
+                    st.info(
+                        f"**Actual Lifted Dice ({len(actual_list)}):** {actual_list} | "
+                        f"**Actual Most Common Pip:** Face {actual_common} | "
+                        f"**Actual Total Sum:** {sum(actual_list)}"
+                    )
+                    if st.button("💾 Save Verified Multi-Die Roll to History", use_container_width=True):
+                        save_analysis_record(
+                            source=f"Mobile Cup Predictor ({len(actual_list)} Dice)",
+                            total_dice=len(actual_list),
+                            recognized_faces=actual_list,
+                        )
+                        st.success("Saved verified roll to history!")
+
+    else:
+        lens_phys = st.radio(
+            "Select Lens",
+            ["Rear Camera", "Front Camera"],
+            horizontal=True,
+            key="phys_lens_radio",
+        )
+        active_phys_facing = "environment" if lens_phys == "Rear Camera" else "user"
+
+        ctx_phys = webrtc_streamer(
+            key=f"cup-physics-predictor-{active_phys_facing}",
+            mode=WebRtcMode.SENDRECV,
+            video_processor_factory=CupShakeProcessor,
+            rtc_configuration=RTC_CONFIG,
+            video_html_attrs=VIDEO_HTML_ATTRS,
+            media_stream_constraints={
+                "video": {
+                    "facingMode": {"ideal": active_phys_facing},
+                    "width": {"ideal": 640},
+                    "height": {"ideal": 480},
+                },
+                "audio": False,
+            },
+            async_processing=True,
+        )
+
+        if ctx_phys.video_processor is not None:
+            ctx_phys.video_processor.update_calibration(cup_diameter_cm, focal_length_px)
+
+        st.divider()
+        setup_col1, setup_col2 = st.columns([1, 2])
+        with setup_col1:
+            dice_count_input = st.number_input(
+                "Number of Dice in Cup (1–6)", min_value=1, max_value=6, value=2, step=1
+            )
+        with setup_col2:
+            detected_init = (
+                ctx_phys.video_processor.get_state()["initial_faces"]
+                if ctx_phys.video_processor
+                else [1] * int(dice_count_input)
+            )
+            default_faces_str = ", ".join(
+                map(str, (detected_init + [1] * 6)[: int(dice_count_input)])
+            )
+            manual_faces_str = st.text_input(
+                "Starting Top Faces (1–6)",
+                value=default_faces_str,
+            )
+
+        active_initial_faces = _parse_active_faces(manual_faces_str, int(dice_count_input))
+
+        b1, b2, b3, b4, b5 = st.columns(5)
+        with b1:
+            if st.button("1️⃣ Scan Initial Dice", use_container_width=True):
+                if ctx_phys.video_processor:
+                    with ctx_phys.video_processor.lock:
+                        ctx_phys.video_processor.mode = "PRE_SHAKE"
+                else:
+                    st.warning("Start the camera first.")
+        with b2:
+            if st.button("🎨 Calibrate Cup Color", use_container_width=True):
+                if ctx_phys.video_processor:
+                    with ctx_phys.video_processor.lock:
+                        ctx_phys.video_processor.calibrate_requested = True
+                else:
+                    st.warning("Start the camera first.")
+        with b3:
+            if st.button("2️⃣ Start Shake Tracking", type="primary", use_container_width=True):
+                if ctx_phys.video_processor:
+                    with ctx_phys.video_processor.lock:
+                        ctx_phys.video_processor.initial_faces = active_initial_faces
+                        ctx_phys.video_processor.tracker.trajectory.clear()
+                        ctx_phys.video_processor.start_time = None
+                        ctx_phys.video_processor.mode = "TRACKING_SHAKE"
+                else:
+                    st.warning("Start the camera first.")
+        with b4:
+            if st.button("3️⃣ Predict Before Lift", type="primary", use_container_width=True):
+                if ctx_phys.video_processor:
+                    with ctx_phys.video_processor.lock:
+                        ctx_phys.video_processor.mode = "IDLE"
+                    state = ctx_phys.video_processor.get_state()
+                    pred = predict_roll_from_trajectory(
+                        trajectory=state["trajectory"],
+                        initial_top_faces=active_initial_faces,
+                        num_simulations=num_sims,
+                    )
+                    st.session_state["physics_prediction"] = pred
+                    st.session_state["physics_initial"] = active_initial_faces
+                else:
+                    st.warning("Start the camera first.")
+        with b5:
+            if st.button("4️⃣ Lift & Verify", use_container_width=True):
+                if ctx_phys.video_processor:
+                    with ctx_phys.video_processor.lock:
+                        ctx_phys.video_processor.mode = "POST_LIFT"
+                else:
+                    st.warning("Start the camera first.")
+
+    # Shared Prediction Output Panel (works for both Mobile Mode and WebRTC Mode)
     pred_result = st.session_state.get("physics_prediction")
     if pred_result is not None:
         st.divider()
@@ -978,25 +1236,6 @@ elif page == "Cup Physics Predictor":
             for f in range(1, 7)
         }
         st.bar_chart(dist_chart)
-
-        if ctx_phys.video_processor:
-            latest = ctx_phys.video_processor.get_state()
-            actual_list = sorted(latest["verified_faces"])
-            if actual_list:
-                actual_common = Counter(actual_list).most_common(1)[0][0]
-                st.info(
-                    f"**Actual Lifted Dice ({len(actual_list)}):** {actual_list} | "
-                    f"**Actual Most Common Pip:** Face {actual_common} | "
-                    f"**Actual Total Sum:** {sum(actual_list)}"
-                )
-
-                if st.button("💾 Save Verified Multi-Die Roll to History"):
-                    save_analysis_record(
-                        source=f"Cup Physics Predictor ({len(actual_list)} Dice)",
-                        total_dice=len(actual_list),
-                        recognized_faces=actual_list,
-                    )
-                    st.success("Saved verified multi-die roll to analysis_history.csv!")
 
 
 # ---------------- HISTORY ----------------
@@ -1049,16 +1288,14 @@ elif page == "About Project":
     st.header("About AI Dice Analyzer")
     st.write(
         """
-        AI Dice Analyzer is a computer vision and rigid-body physics application.
+        AI Dice Analyzer is a computer vision and rigid-body physics application with dedicated Mobile and Desktop camera interfaces.
 
         Main objectives:
 
-        - Multiple dice detection.
-        - Dice face recognition.
-        - Live camera tracking.
+        - Multiple dice detection & face recognition.
+        - Native mobile camera capture & live WebRTC tracking.
         - Opaque-cup 3D motion tracking and Monte Carlo physics roll prediction (1–6 dice).
-        - Face frequency analysis and identification of the most frequent face.
-        - Persistent roll history and statistics.
+        - Face frequency analysis and persistent roll history.
         """
     )
     st.caption("Built using Python, OpenCV, NumPy, and Streamlit.")
