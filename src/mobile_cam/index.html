@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: #0e1117; color: #fafafa; padding: 6px; }
+    .cam-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 640px;
+      margin: 0 auto;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #161b22;
+      border: 1px solid #30363d;
+    }
+    video { display: none; }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      max-width: 640px;
+      margin: 10px auto 4px auto;
+    }
+    button {
+      flex: 1 1 45%;
+      min-height: 44px;
+      border: none;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: #21262d;
+      border: 1px solid #30363d;
+      transition: opacity 0.15s;
+    }
+    button:active { opacity: 0.75; }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.warn { background: #d29922; color: #000; border-color: #e3b341; }
+    button.danger { background: #da3633; border-color: #f85149; }
+    .status-bar {
+      max-width: 640px;
+      margin: 6px auto 0 auto;
+      font-size: 12px;
+      color: #8b949e;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="cam-wrap">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="toolbar" id="toolbar"></div>
+  <div class="status-bar" id="statusBar">Initializing rear camera...</div>
+
+  <script>
+    // ---- Streamlit Component v1 Bridge ----
+    function sendMsg(type, data) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+    }
+    function setFrameHeight() {
+      sendMsg("streamlit:setFrameHeight", { height: document.documentElement.scrollHeight + 8 });
+    }
+    function setComponentValue(val) {
+      sendMsg("streamlit:setComponentValue", { value: val });
+    }
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const toolbar = document.getElementById("toolbar");
+    const statusBar = document.getElementById("statusBar");
+
+    const offscreen = document.createElement("canvas");
+    const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+
+    let appMode = "dice"; // "dice" or "cup"
+    let facingMode = "environment";
+    let stream = null;
+    let fps = 0;
+    let lastFrameTime = performance.now();
+
+    // Dice live tracker state
+    let prevBoxes = [];
+    let stableCount = 0;
+    let autoSentLock = false;
+    let serverLabels = [];
+
+    // Cup live tracker state
+    let cupStage = "IDLE"; // IDLE | PRE_SHAKE | TRACKING_SHAKE | POST_LIFT
+    let refRGB = null;
+    let trail = [];
+    let shakeFrames = [];
+    let shakeStartTime = 0;
+    let lastSampleTime = 0;
+    let cupDiameterCm = 8.5;
+    let focalLengthPx = 500.0;
+
+    async function startCamera() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+      }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+          },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        offscreen.width = 320;
+        offscreen.height = Math.round((canvas.height / canvas.width) * 320) || 240;
+        statusBar.textContent = `Live Camera Active (${facingMode === "environment" ? "Rear Lens" : "Front Lens"})`;
+        setFrameHeight();
+      } catch (err) {
+        statusBar.textContent = "Camera permission blocked or unavailable: " + err.message;
+        setFrameHeight();
+      }
+    }
+
+    function captureSnapshotBase64(targetWidth = 480, quality = 0.82) {
+      const snap = document.createElement("canvas");
+      const scale = targetWidth / canvas.width;
+      snap.width = targetWidth;
+      snap.height = Math.round(canvas.height * scale);
+      snap.getContext("2d").drawImage(video, 0, 0, snap.width, snap.height);
+      return snap.toDataURL("image/jpeg", quality).split(",")[1];
+    }
+
+    function renderToolbar() {
+      if (appMode === "dice") {
+        toolbar.innerHTML = `
+          <button class="primary" id="btnScanDice">📸 Capture & Recognize Now</button>
+          <button id="btnResetDice">🔄 Reset Lock</button>
+          <button id="btnFlipCam">🔁 Flip Lens</button>
+        `;
+        document.getElementById("btnScanDice").onclick = () => {
+          setComponentValue({
+            event_id: Date.now() + "-" + Math.random(),
+            action: "dice_frame",
+            b64: captureSnapshotBase64(480, 0.85)
+          });
+          statusBar.textContent = "Sent frame to OpenCV face recognizer...";
+        };
+        document.getElementById("btnResetDice").onclick = () => {
+          stableCount = 0;
+          autoSentLock = false;
+          serverLabels = [];
+          statusBar.textContent = "Tracking lock reset.";
+        };
+        document.getElementById("btnFlipCam").onclick = () => {
+          facingMode = facingMode === "environment" ? "user" : "environment";
+          startCamera();
+        };
+      } else {
+        toolbar.innerHTML = `
+          <button id="btnScanInit">1️⃣ Scan Initial Dice</button>
+          <button class="warn" id="btnCalCup">🎨 Calibrate Cup</button>
+          <button class="primary" id="btnStartShake">2️⃣ Start Live Shake</button>
+          <button class="primary" id="btnPredict">3️⃣ Predict Before Lift</button>
+          <button id="btnVerifyLift">4️⃣ Lift & Verify</button>
+          <button id="btnFlipCamCup">🔁 Flip Lens</button>
+        `;
+        document.getElementById("btnScanInit").onclick = () => {
+          cupStage = "PRE_SHAKE";
+          setComponentValue({
+            event_id: Date.now() + "-" + Math.random(),
+            action: "cup_initial_dice",
+            b64: captureSnapshotBase64(480, 0.85)
+          });
+          statusBar.textContent = "Scanned starting dice before covering with cup.";
+        };
+        document.getElementById("btnCalCup").onclick = () => {
+          // Sample median RGB inside center guide box
+          const w = offscreen.width, h = offscreen.height;
+          offCtx.drawImage(video, 0, 0, w, h);
+          const rx = Math.floor(w * 0.38), ry = Math.floor(h * 0.32);
+          const rw = Math.floor(w * 0.24), rh = Math.floor(h * 0.36);
+          const img = offCtx.getImageData(rx, ry, rw, rh).data;
+          let rSum = 0, gSum = 0, bSum = 0, n = 0;
+          for (let i = 0; i < img.length; i += 16) {
+            rSum += img[i]; gSum += img[i + 1]; bSum += img[i + 2]; n++;
+          }
+          refRGB = [rSum / n, gSum / n, bSum / n];
+          trail = [];
+          statusBar.textContent = "Cup color calibrated! Now tap 2️⃣ Start Live Shake.";
+        };
+        document.getElementById("btnStartShake").onclick = () => {
+          if (!refRGB) {
+            // Auto-calibrate from center ROI if user skipped manual calibration
+            document.getElementById("btnCalCup").click();
+          }
+          cupStage = "TRACKING_SHAKE";
+          trail = [];
+          shakeFrames = [];
+          shakeStartTime = performance.now();
+          lastSampleTime = 0;
+          statusBar.textContent = "Tracking cup motion live... Shake cup, then tap 3️⃣ Predict Before Lift.";
+        };
+        document.getElementById("btnPredict").onclick = () => {
+          cupStage = "IDLE";
+          setComponentValue({
+            event_id: Date.now() + "-" + Math.random(),
+            action: "cup_predict_shake",
+            frames: shakeFrames.slice(0, 45)
+          });
+          statusBar.textContent = `Running 3D physics simulation on ${shakeFrames.length} tracked frames...`;
+        };
+        document.getElementById("btnVerifyLift").onclick = () => {
+          cupStage = "POST_LIFT";
+          setComponentValue({
+            event_id: Date.now() + "-" + Math.random(),
+            action: "cup_verify_lift",
+            b64: captureSnapshotBase64(480, 0.85)
+          });
+          statusBar.textContent = "Captured final lifted dice for verification.";
+        };
+        document.getElementById("btnFlipCamCup").onclick = () => {
+          facingMode = facingMode === "environment" ? "user" : "environment";
+          startCamera();
+        };
+      }
+      setFrameHeight();
+    }
+
+    // ---- Real-Time 30 FPS Visual Tracking Loop ----
+    function detectBrightDiceRegions(w, h) {
+      offCtx.drawImage(video, 0, 0, w, h);
+      const data = offCtx.getImageData(0, 0, w, h).data;
+      const cell = 16;
+      const cols = Math.floor(w / cell);
+      const rows = Math.floor(h / cell);
+      const active = [];
+
+      for (let r = 1; r < rows - 1; r++) {
+        for (let c = 1; c < cols - 1; c++) {
+          const px = (r * cell + 8) * w + (c * cell + 8);
+          const idx = px * 4;
+          const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          if (lum > 185) {
+            active.push({ c, r });
+          }
+        }
+      }
+      // Cluster adjacent bright cells into bounding boxes
+      const visited = new Set();
+      const boxes = [];
+      for (const pt of active) {
+        const key = `${pt.c},${pt.r}`;
+        if (visited.has(key)) continue;
+        const queue = [pt];
+        visited.add(key);
+        let minC = pt.c, maxC = pt.c, minR = pt.r, maxR = pt.r, count = 0;
+        while (queue.length) {
+          const cur = queue.shift();
+          count++;
+          minC = Math.min(minC, cur.c); maxC = Math.max(maxC, cur.c);
+          minR = Math.min(minR, cur.r); maxR = Math.max(maxR, cur.r);
+          for (const nb of active) {
+            const nk = `${nb.c},${nb.r}`;
+            if (!visited.has(nk) && Math.abs(nb.c - cur.c) <= 1 && Math.abs(nb.r - cur.r) <= 1) {
+              visited.add(nk);
+              queue.push(nb);
+            }
+          }
+        }
+        const bw = (maxC - minC + 1) * cell;
+        const bh = (maxR - minR + 1) * cell;
+        const aspect = bw / Math.max(bh, 1);
+        if (count >= 2 && count <= 36 && aspect >= 0.55 && aspect <= 1.8) {
+          boxes.push({
+            x: Math.max(0, minC * cell - 6),
+            y: Math.max(0, minR * cell - 6),
+            w: Math.min(w, bw + 12),
+            h: Math.min(h, bh + 12)
+          });
+        }
+      }
+      return boxes;
+    }
+
+    function trackCupBlob(w, h) {
+      if (!refRGB) return null;
+      offCtx.drawImage(video, 0, 0, w, h);
+      const data = offCtx.getImageData(0, 0, w, h).data;
+      let minX = w, maxX = 0, minY = h, maxY = 0, hits = 0;
+      for (let y = 0; y < h; y += 2) {
+        for (let x = 0; x < w; x += 2) {
+          const idx = (y * w + x) * 4;
+          const dr = data[idx] - refRGB[0];
+          const dg = data[idx + 1] - refRGB[1];
+          const db = data[idx + 2] - refRGB[2];
+          const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+          if (dist < 58) {
+            hits++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (hits < 25 || maxX <= minX || maxY <= minY) return null;
+      return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    }
+
+    function processLoop(now) {
+      const dt = now - lastFrameTime;
+      if (dt > 0) fps = fps === 0 ? 1000 / dt : fps * 0.85 + (1000 / dt) * 0.15;
+      lastFrameTime = now;
+
+      if (video.readyState >= 2 && canvas.width > 0) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const ow = offscreen.width, oh = offscreen.height;
+        const sx = canvas.width / ow, sy = canvas.height / oh;
+
+        if (appMode === "dice") {
+          const boxes = detectBrightDiceRegions(ow, oh);
+          if (boxes.length > 0 && boxes.length === prevBoxes.length) {
+            let maxShift = 0;
+            for (let i = 0; i < boxes.length; i++) {
+              maxShift = Math.max(maxShift, Math.hypot(boxes[i].x - prevBoxes[i].x, boxes[i].y - prevBoxes[i].y));
+            }
+            if (maxShift < 4.5) {
+              stableCount++;
+            } else {
+              stableCount = 0;
+              autoSentLock = false;
+            }
+          } else {
+            stableCount = 0;
+            if (boxes.length === 0) autoSentLock = false;
+          }
+          prevBoxes = boxes;
+
+          // Auto-trigger OpenCV face recognition once dice hold steady for ~15 frames
+          if (stableCount === 15 && !autoSentLock && boxes.length > 0) {
+            autoSentLock = true;
+            setComponentValue({
+              event_id: Date.now() + "-" + Math.random(),
+              action: "dice_frame",
+              b64: captureSnapshotBase64(480, 0.85)
+            });
+          }
+
+          boxes.forEach((b, idx) => {
+            const locked = stableCount >= 15;
+            ctx.strokeStyle = locked ? "#00ff66" : "#ffcc00";
+            ctx.lineWidth = 3;
+            ctx.strokeRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
+            ctx.fillStyle = locked ? "#00ff66" : "#ffcc00";
+            ctx.font = "bold 15px sans-serif";
+            const srv = serverLabels[idx];
+            const tag = srv ? `#${idx + 1} Face:${srv} LOCKED` : (locked ? `#${idx + 1} LOCKED` : `#${idx + 1} Stabilizing`);
+            ctx.fillText(tag, b.x * sx, Math.max(20, b.y * sy - 6));
+          });
+
+          ctx.fillStyle = "rgba(0,0,0,0.55)";
+          ctx.fillRect(8, 8, 255, 52);
+          ctx.fillStyle = "#00ffff";
+          ctx.font = "bold 14px sans-serif";
+          ctx.fillText(`Live Tracked Dice: ${boxes.length}`, 16, 28);
+          ctx.fillStyle = "#00ff66";
+          ctx.fillText(`Stream: ${fps.toFixed(1)} FPS | ${stableCount >= 15 ? "LOCKED" : "SCANNING"}`, 16, 48);
+
+        } else {
+          // Cup Physics Live Tracking Mode
+          const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
+          const rx = (canvas.width - roiW) / 2, ry = (canvas.height - roiH) / 2;
+
+          if (!refRGB || cupStage === "IDLE") {
+            ctx.strokeStyle = "rgba(255,255,255,0.65)";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(rx, ry, roiW, roiH);
+            ctx.setLineDash([]);
+          }
+
+          const cupBox = trackCupBlob(ow, oh);
+          if (cupBox) {
+            const bx = cupBox.x * sx, by = cupBox.y * sy;
+            const bw = cupBox.w * sx, bh = cupBox.h * sy;
+            const zCm = ((cupDiameterCm / 100.0) * focalLengthPx) / Math.max(bw, 1) * 100.0;
+
+            ctx.strokeStyle = "#ff9900";
+            ctx.lineWidth = 3;
+            ctx.strokeRect(bx, by, bw, bh);
+            ctx.fillStyle = "#ff9900";
+            ctx.font = "bold 14px sans-serif";
+            ctx.fillText(`Cup | Dist: ${zCm.toFixed(0)}cm`, bx, Math.max(20, by - 6));
+
+            if (cupStage === "TRACKING_SHAKE") {
+              trail.push({ x: bx + bw / 2, y: by + bh / 2 });
+              if (trail.length > 60) trail.shift();
+
+              // Buffer timestamped frames (~15 FPS) for Python CupMotionTracker
+              if (now - lastSampleTime >= 65 && shakeFrames.length < 55) {
+                lastSampleTime = now;
+                shakeFrames.push({
+                  t: (now - shakeStartTime) / 1000.0,
+                  b64: captureSnapshotBase64(320, 0.72)
+                });
+              }
+            }
+          }
+
+          if (trail.length > 1) {
+            ctx.strokeStyle = "#00e5ff";
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(trail[0].x, trail[0].y);
+            for (let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = "rgba(0,0,0,0.55)";
+          ctx.fillRect(8, 8, 285, 52);
+          ctx.fillStyle = "#00ffff";
+          ctx.font = "bold 14px sans-serif";
+          ctx.fillText(`Stage: ${cupStage} | Pts: ${shakeFrames.length}`, 16, 28);
+          ctx.fillStyle = "#00ff66";
+          ctx.fillText(`Live Rear Cam: ${fps.toFixed(1)} FPS`, 16, 48);
+        }
+      }
+      requestAnimationFrame(processLoop);
+    }
+
+    window.addEventListener("message", (event) => {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      const nextMode = args.mode || "dice";
+      cupDiameterCm = args.cup_diameter_cm || 8.5;
+      focalLengthPx = args.focal_length_px || 500.0;
+      if (Array.isArray(args.server_labels)) {
+        serverLabels = args.server_labels;
+      }
+      if (nextMode !== appMode) {
+        appMode = nextMode;
+        renderToolbar();
+      }
+      setFrameHeight();
+    });
+
+    renderToolbar();
+    startCamera();
+    requestAnimationFrame(processLoop);
+    sendMsg("streamlit:componentReady", { apiVersion: 1 });
+  </script>
+</body>
+</html>
