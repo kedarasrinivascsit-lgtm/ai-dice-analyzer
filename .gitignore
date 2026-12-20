@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+results/live_crops/
+results/live_detector_debug/
