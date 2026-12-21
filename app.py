@@ -125,23 +125,22 @@ def decode_b64_bgr(b64_str):
 
 def _recognize_single_die_crop(raw_bgr, corrected_bgr, dx, dy, dw, dh, js_pips=0):
     """
-    Runs face_recognizer.recognize_face() across both original and CLAHE-corrected
-    crops at 0% and +5% margins so outer pips are never clipped and top-face pips
-    are cleanly separated from side-face pips.
+    Runs face_recognizer.recognize_face() on inset crops (-3% and 0%) so outer
+    table shadows and corner borders never add an extra pip (preventing 5 -> 6).
     """
     h, w = raw_bgr.shape[:2]
     votes = []
 
-    for img_src, weight in ((raw_bgr, 1.1), (corrected_bgr, 1.0)):
-        for pad_ratio in (0.0, 0.05):
-            px = int(round(dw * pad_ratio))
-            py = int(round(dh * pad_ratio))
-            x1 = max(0, dx - px)
-            y1 = max(0, dy - py)
-            x2 = min(w, dx + dw + px)
-            y2 = min(h, dy + dh + py)
+    for img_src, weight in ((raw_bgr, 1.15), (corrected_bgr, 1.0)):
+        for inset_ratio in (0.03, 0.0):
+            ix = int(round(dw * inset_ratio))
+            iy = int(round(dh * inset_ratio))
+            x1 = max(0, dx + ix)
+            y1 = max(0, dy + iy)
+            x2 = min(w, dx + dw - ix)
+            y2 = min(h, dy + dh - iy)
             crop = img_src[y1:y2, x1:x2]
-            if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
+            if crop.size == 0 or crop.shape[0] < 22 or crop.shape[1] < 22:
                 continue
 
             res = recognize_face(crop)
@@ -165,10 +164,82 @@ def _recognize_single_die_crop(raw_bgr, corrected_bgr, dx, dy, dw, dh, js_pips=0
         best_conf = float(np.mean(face_raw_confs[best_face]))
         return best_face, round(best_conf, 3)
 
-    if 1 <= int(js_pips) <= 6:
-        return int(js_pips), 0.68
-
     return None, 0.0
+
+
+def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracker=False):
+    if bgr_image is None or bgr_image.size == 0:
+        return []
+
+    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
+    h, w = bgr_image.shape[:2]
+    candidate_boxes = []
+
+    if client_boxes:
+        for box in client_boxes:
+            dx = int(round(box["x"] * w))
+            dy = int(round(box["y"] * h))
+            dw = int(round(box["w"] * w))
+            dh = int(round(box["h"] * h))
+            if dw >= 22 and dh >= 22:
+                candidate_boxes.append((dx, dy, dw, dh, int(box.get("js_pips", 0))))
+
+    if not candidate_boxes:
+        for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
+            if dw >= 24 and dh >= 24 and dw <= w * 0.42 and dh <= h * 0.42:
+                aspect = dw / float(max(dh, 1))
+                if 0.74 <= aspect <= 1.35:
+                    candidate_boxes.append((dx, dy, dw, dh, 0))
+
+    if not candidate_boxes:
+        return []
+
+    candidate_boxes.sort(key=lambda b: (b[1] // max(25, h // 12), b[0]))
+
+    tracker = None
+    if use_tracker:
+        if "server_dice_tracker" not in st.session_state:
+            st.session_state["server_dice_tracker"] = DiceTracker(max_distance=90, max_missing=5)
+        tracker = st.session_state["server_dice_tracker"]
+        tracker.update([(b[0], b[1], b[2], b[3]) for b in candidate_boxes[:max_dice]])
+
+    items = []
+    for (dx, dy, dw, dh, js_pips) in candidate_boxes[:max_dice]:
+        face, conf = _recognize_single_die_crop(
+            bgr_image, corrected, dx, dy, dw, dh, js_pips=js_pips
+        )
+        if face is None:
+            continue
+
+        stable_face = face
+        if tracker is not None:
+            cx, cy = dx + dw // 2, dy + dh // 2
+            best_tid = None
+            best_dist = 90.0
+            for tid, tinfo in tracker.tracks.items():
+                tx, ty = tinfo["center"]
+                dist = float(np.hypot(cx - tx, cy - ty))
+                if dist < best_dist:
+                    best_dist = dist
+                    best_tid = tid
+            if best_tid is not None and hasattr(tracker, "record_face"):
+                stable_face = tracker.record_face(best_tid, face)
+
+        items.append({
+            "id": len(items) + 1,
+            "face": int(stable_face),
+            "confidence": conf,
+            "status": "VALIDATED",
+            "norm_box": {
+                "x": round(dx / float(w), 4),
+                "y": round(dy / float(h), 4),
+                "w": round(dw / float(w), 4),
+                "h": round(dh / float(h), 4),
+                "face": int(stable_face),
+            },
+        })
+
+    return items
 
 
 def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracker=False):

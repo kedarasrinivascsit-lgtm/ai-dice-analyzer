@@ -54,7 +54,7 @@ def detect_pip_centers(mask, min_area, max_area):
     )
 
     centers = []
-    diagnostics = []
+    areas = []
 
     for contour in contours:
         area = cv2.contourArea(contour)
@@ -66,31 +66,26 @@ def detect_pip_centers(mask, min_area, max_area):
             continue
 
         circularity = 4.0 * np.pi * area / (perimeter * perimeter)
-        x, y, w, h = cv2.boundingRect(contour)
-        ratio = w / float(max(h, 1))
-
-        diagnostics.append({
-            "area": round(area, 1),
-            "circularity": round(circularity, 3),
-            "width": w,
-            "height": h,
-            "ratio": round(ratio, 3),
-        })
-
-        if circularity < 0.48:
+        if circularity < 0.58:
             continue
 
-        if not 0.48 <= ratio <= 2.10:
+        x, y, w, h = cv2.boundingRect(contour)
+        ratio = w / float(max(h, 1))
+        if not 0.55 <= ratio <= 1.85:
             continue
 
         centers.append((x + w / 2.0, y + h / 2.0))
+        areas.append(area)
 
-    return centers, diagnostics
+    if len(areas) >= 2 and (max(areas) / max(min(areas), 1.0)) > 3.2:
+        return []
+
+    return centers
 
 
 def filter_interior_pips(mask, min_area, max_area):
     h_m, w_m = mask.shape[:2]
-    margin = max(2, int(min(w_m, h_m) * 0.04))
+    margin = max(2, int(min(w_m, h_m) * 0.06))
 
     interior = mask.copy()
     interior[:margin, :] = 0
@@ -120,66 +115,49 @@ def inspect_pip_evidence(candidate):
         return False, {}
 
     height, width = candidate.shape[:2]
-    if width < 20 or height < 20:
+    if width < 22 or height < 22:
         return False, {}
 
     gray = cv2.cvtColor(candidate, cv2.COLOR_BGR2GRAY)
 
-    # Works for both light dice (dark pips) and dark/colored dice (bright pips)
+    # Require a uniform die body background (rejects cluttered objects/text)
+    p75 = float(np.percentile(gray, 75))
+    p25 = float(np.percentile(gray, 25))
+    p50 = float(np.percentile(gray, 50))
+    body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
+    uniform_ratio = float(np.mean(np.abs(gray.astype(np.float32) - body_tone) <= 32.0))
+    if uniform_ratio < 0.56:
+        return False, {"reason": "non_uniform_surface"}
+
     contrast_span = float(np.percentile(gray, 92) - np.percentile(gray, 8))
-    if contrast_span < 32.0:
+    if contrast_span < 35.0:
         return False, {"reason": "low_contrast"}
 
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
     candidate_area = width * height
-    min_pip_area = max(6.0, candidate_area * 0.0012)
-    max_pip_area = candidate_area * 0.045
+    min_pip_area = max(7.0, candidate_area * 0.0015)
+    max_pip_area = candidate_area * 0.042
 
-    # Check both dark pips on light faces and light pips on dark/colored faces
     _, otsu_dark = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     _, otsu_light = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-    block_size = min(31, (min(width, height) // 2) * 2 - 1)
-    block_size = max(11, block_size)
-    adaptive = cv2.adaptiveThreshold(
-        blurred,
-        255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,
-        block_size,
-        6,
-    )
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     otsu_dark_clean = cv2.morphologyEx(otsu_dark, cv2.MORPH_OPEN, kernel)
     otsu_light_clean = cv2.morphologyEx(otsu_light, cv2.MORPH_OPEN, kernel)
-    adaptive_clean = cv2.morphologyEx(adaptive, cv2.MORPH_OPEN, kernel)
 
-    dark_centers, dark_details = filter_interior_pips(otsu_dark_clean, min_pip_area, max_pip_area)
-    light_centers, _ = filter_interior_pips(otsu_light_clean, min_pip_area, max_pip_area)
-    adaptive_centers, adaptive_details = filter_interior_pips(adaptive_clean, min_pip_area, max_pip_area)
+    dark_centers = filter_interior_pips(otsu_dark_clean, min_pip_area, max_pip_area)
+    light_centers = filter_interior_pips(otsu_light_clean, min_pip_area, max_pip_area)
 
     best_otsu = dark_centers if len(dark_centers) >= len(light_centers) else light_centers
-    all_centers = remove_duplicate_pips(
-        best_otsu + adaptive_centers,
-        minimum_distance=max(3.5, min(width, height) * 0.025),
+    unique_pips = remove_duplicate_pips(
+        best_otsu,
+        minimum_distance=max(4.0, min(width, height) * 0.03),
     )
 
-    # Reject dense text/clutter (> 16 speckles)
-    if len(all_centers) > 16:
-        return False, {"reason": "too_many_blobs", "unique_count": len(all_centers)}
+    if not (1 <= len(unique_pips) <= 12):
+        return False, {"reason": "invalid_pip_count", "count": len(unique_pips)}
 
-    valid_pip_evidence = (1 <= len(best_otsu) <= 15) or (1 <= len(adaptive_centers) <= 15)
-
-    diagnostics = {
-        "otsu_count": len(best_otsu),
-        "adaptive_count": len(adaptive_centers),
-        "unique_count": len(all_centers),
-        "otsu_details": dark_details,
-        "adaptive_details": adaptive_details,
-    }
-
-    return valid_pip_evidence, diagnostics
+    return True, {"unique_count": len(unique_pips)}
 
 
 def detect_dice_in_frame(frame):
@@ -200,7 +178,7 @@ def detect_dice_in_frame(frame):
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
 
     median = np.median(blurred)
-    lower = int(max(20, 0.60 * median))
+    lower = int(max(25, 0.65 * median))
     upper = int(min(220, 1.33 * median))
     if upper <= lower:
         upper = lower + 45
@@ -212,12 +190,11 @@ def detect_dice_in_frame(frame):
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     detections = []
-    candidate_reports = []
     frame_area = small_frame.shape[0] * small_frame.shape[1]
-    min_area = frame_area * 0.0025
-    max_area = frame_area * 0.22
+    min_area = frame_area * 0.003
+    max_area = frame_area * 0.16
 
-    for idx, contour in enumerate(contours, start=1):
+    for contour in contours:
         area = cv2.contourArea(contour)
         if area < min_area or area > max_area:
             continue
@@ -228,37 +205,32 @@ def detect_dice_in_frame(frame):
             continue
 
         solidity = area / hull_area
-        if solidity < 0.68:
+        if solidity < 0.78:
             continue
 
         x, y, w, h = cv2.boundingRect(hull)
-        if w < 20 or h < 20:
+        if w < 24 or h < 24:
             continue
 
+        # Strict square/cuboid die aspect ratio
         ratio = w / float(h)
-        if not 0.65 <= ratio <= 1.55:
+        if not 0.74 <= ratio <= 1.35:
             continue
 
         rectangularity = area / float(w * h)
-        if rectangularity < 0.44:
+        if rectangularity < 0.55:
             continue
 
-        padding_x = max(2, int(w * 0.04))
-        padding_y = max(2, int(h * 0.04))
-        x1 = max(0, x - padding_x)
-        y1 = max(0, y - padding_y)
-        x2 = min(small_frame.shape[1], x + w + padding_x)
-        y2 = min(small_frame.shape[0], y + h + padding_y)
+        # Inset 2% so outer background borders are excluded
+        inset_x = max(1, int(w * 0.02))
+        inset_y = max(1, int(h * 0.02))
+        x1 = max(0, x + inset_x)
+        y1 = max(0, y + inset_y)
+        x2 = min(small_frame.shape[1], x + w - inset_x)
+        y2 = min(small_frame.shape[0], y + h - inset_y)
 
         candidate_crop = small_frame[y1:y2, x1:x2]
-        passed, pip_info = inspect_pip_evidence(candidate_crop)
-
-        candidate_reports.append({
-            "index": idx,
-            "bbox": (x1, y1, x2 - x1, y2 - y1),
-            "passed": passed,
-            "pip_info": pip_info,
-        })
+        passed, _ = inspect_pip_evidence(candidate_crop)
 
         if passed:
             detections.append((
@@ -270,16 +242,4 @@ def detect_dice_in_frame(frame):
 
     detections = non_max_suppression(detections, threshold=0.45)
     detections.sort(key=lambda box: (box[1], box[0]))
-
-    current_time = time.perf_counter()
-    if DEBUG_ENABLED and (current_time - _last_debug_time >= DEBUG_INTERVAL) and candidate_reports:
-        _last_debug_time = current_time
-        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-        for report in candidate_reports:
-            cx, cy, cw, ch = report["bbox"]
-            cv2.imwrite(
-                str(DEBUG_DIR / f"candidate_{report['index']}.jpg"),
-                small_frame[cy : cy + ch, cx : cx + cw],
-            )
-
     return detections

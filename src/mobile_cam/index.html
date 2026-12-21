@@ -469,6 +469,7 @@
       if (x2 - x1 < 8 || y2 - y1 < 8) return false;
 
       let minL = 255, maxL = 0, edgeHits = 0, samples = 0;
+      const lums = [];
       for (let y = y1; y < y2 - 1; y += 2) {
         const rowOff = y * imgW;
         const nextRowOff = (y + 1) * imgW;
@@ -481,18 +482,27 @@
           const lr = (77 * data[ir] + 150 * data[ir + 1] + 29 * data[ir + 2]) >> 8;
           const ld = (77 * data[id] + 150 * data[id + 1] + 29 * data[id + 2]) >> 8;
 
+          lums.push(l);
           if (l < minL) minL = l;
           if (l > maxL) maxL = l;
-          if (Math.abs(l - lr) > 22 || Math.abs(l - ld) > 22) edgeHits++;
+          if (Math.abs(l - lr) > 25 || Math.abs(l - ld) > 25) edgeHits++;
           samples++;
         }
       }
 
-      if (samples < 6) return false;
+      if (samples < 8) return false;
       const contrast = maxL - minL;
       const edgeRatio = edgeHits / samples;
-      // Must have internal pip contrast (>= 34) and compact pip edges (3% to 55%)
-      return contrast >= 34 && edgeRatio >= 0.03 && edgeRatio <= 0.55;
+      if (contrast < 38 || edgeRatio < 0.03 || edgeRatio > 0.42) return false;
+
+      // Require >= 58% of interior pixels to share the uniform die surface color
+      lums.sort((a, b) => a - b);
+      const bodyTone = lums[Math.floor(lums.length * 0.72)];
+      let uniform = 0;
+      for (let k = 0; k < lums.length; k++) {
+        if (Math.abs(lums[k] - bodyTone) <= 30) uniform++;
+      }
+      return (uniform / lums.length) >= 0.58;
     }
 
     function detectVerifiedDiceCandidates(w, h) {
@@ -578,8 +588,8 @@
           const fillRatio = count / Math.max(gridW * gridH, 1);
 
           // Square/cuboid die geometry (rejects elongated rectangles and thin lines)
-          if (bw < 18 || bh < 18 || bw > w * 0.45 || bh > h * 0.45) continue;
-          if (aspect < 0.72 || aspect > 1.38 || fillRatio < 0.56) continue;
+          if (bw < 18 || bh < 18 || bw > w * 0.42 || bh > h * 0.42) continue;
+          if (aspect < 0.75 || aspect > 1.34 || fillRatio < 0.60) continue;
 
           const bx = Math.max(0, minC * cell - 3);
           const by = Math.max(0, minR * cell - 3);
