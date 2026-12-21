@@ -26,7 +26,14 @@ class DiceTracker:
     gating, multi-frame consensus locking, and common-pip grouping.
     """
 
-    def __init__(self, max_distance=95.0, max_missing=8, min_stable_frames=2, consensus_window=9):
+    def __init__(
+        self,
+        max_distance=95.0,
+        max_missing=8,
+        min_stable_frames=2,
+        consensus_window=9,
+        **kwargs,
+    ):
         self.max_distance = float(max_distance)
         self.max_missing = int(max_missing)
         self.min_stable_frames = int(min_stable_frames)
@@ -62,10 +69,6 @@ class DiceTracker:
         return tid
 
     def update(self, detections):
-        """
-        Associates detected (x, y, w, h) boxes to existing tracks using optimal
-        Hungarian assignment over combined normalized distance and IoU cost.
-        """
         detections = [tuple(int(v) for v in box[:4]) for box in (detections or [])]
 
         if not self.tracks:
@@ -151,7 +154,6 @@ class DiceTracker:
         shift = float(np.hypot(new_cx - old_cx, new_cy - old_cy))
         t["velocity"] = (new_cx - old_cx, new_cy - old_cy)
 
-        # Smooth stationary boxes to prevent jitter; respond fast when moving
         alpha = 0.35 if shift < 5.0 else 0.75
         bx, by, bw, bh = t["box"]
         sm_box = (
@@ -166,7 +168,6 @@ class DiceTracker:
         t["missing"] = 0
         t["hits"] += 1
 
-        # Reopen recognition if the die was rolled or moved significantly
         move_thresh = max(14.0, max(dw, dh) * 0.35)
         if shift > move_thresh:
             t["is_moving"] = True
@@ -181,11 +182,6 @@ class DiceTracker:
             t["stable_frames"] += 1
 
     def record_face(self, tid, face, confidence=0.80):
-        """
-        Records a single-frame pip prediction for track `tid` and promotes
-        the track to VERIFIED once multi-frame consensus is reached.
-        Returns the confirmed face int (or None if still uncertain/stabilizing).
-        """
         if tid not in self.tracks:
             return face
 
@@ -204,7 +200,6 @@ class DiceTracker:
         t["face_history"].append(face_int)
         t["conf_history"].append(conf_val)
 
-        # Confidence-weighted voting across consecutive stable frames
         weighted_votes = {}
         counts = Counter(t["face_history"])
         for f_val, c_val in zip(t["face_history"], t["conf_history"]):
@@ -215,7 +210,6 @@ class DiceTracker:
         total_obs = len(t["face_history"])
         mean_conf = float(np.mean([c for f, c in zip(t["face_history"], t["conf_history"]) if f == best_face]))
 
-        # Confirm once >= 2 stable observations agree (or >= 1 high-confidence snapshot)
         if agree_count >= 2 or (total_obs == 1 and mean_conf >= 0.72):
             t["locked_face"] = best_face
             t["confidence"] = round(mean_conf, 3)
@@ -226,10 +220,6 @@ class DiceTracker:
         return t["locked_face"]
 
     def get_summary(self):
-        """
-        Returns structured individual results and Common-Dice Groups for all
-        active tracks, separating VERIFIED dice from UNCERTAIN dice.
-        """
         active = [t for t in self.tracks.values() if t["missing"] <= 2]
         active.sort(key=lambda item: item["id"])
 
