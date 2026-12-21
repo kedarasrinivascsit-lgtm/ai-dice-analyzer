@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from src.dice_detection.die_classifier import verify_and_classify_die
+from .die_classifier import verify_and_classify_die
 
 
 def non_max_suppression(detections, threshold=0.40):
@@ -9,7 +9,7 @@ def non_max_suppression(detections, threshold=0.40):
 
     detections = sorted(
         detections,
-        key=lambda item: item[4],  # Sort by ML confidence descending
+        key=lambda item: item[4],
         reverse=True,
     )
 
@@ -41,60 +41,65 @@ def non_max_suppression(detections, threshold=0.40):
 
 def _generate_candidate_boxes(small_frame):
     """
-    Generates candidate cube regions using both MSER (Maximally Stable Extremal
-    Regions) and adaptive Canny contours so light, colored, and dark dice are
-    proposed reliably without missing low-contrast edges.
+    Generates multi-scale candidate cube regions across MSER, Canny edges,
+    and adaptive Otsu light/dark regions so dice at normal camera distances
+    (16-180 px) are reliably proposed.
     """
     h_img, w_img = small_frame.shape[:2]
     frame_area = h_img * w_img
-    min_area = int(frame_area * 0.0025)
-    max_area = int(frame_area * 0.16)
+    min_area = max(220, int(frame_area * 0.0009))
+    max_area = int(frame_area * 0.22)
 
     gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     raw_boxes = []
 
-    # Hypothesis Stream 1: MSER (finds stable uniform die bodies directly)
+    # Hypothesis Stream 1: MSER
     try:
-        mser = cv2.MSER_create(delta=5, min_area=max(400, min_area), max_area=max_area)
+        mser = cv2.MSER_create(delta=5, min_area=min_area, max_area=max_area)
         _, mser_boxes = mser.detectRegions(blurred)
         for (x, y, w, h) in mser_boxes:
-            if w >= 24 and h >= 24 and 0.72 <= (w / float(h)) <= 1.38:
+            if w >= 16 and h >= 16 and 0.68 <= (w / float(h)) <= 1.45:
                 raw_boxes.append((int(x), int(y), int(w), int(h)))
     except Exception:
         pass
 
-    # Hypothesis Stream 2: Multi-scale Canny + Morphological Closing
+    # Hypothesis Stream 2: Canny + Morphological Closing
     median = np.median(blurred)
-    lower = int(max(24, 0.65 * median))
-    upper = int(min(220, 1.35 * median))
+    lower = int(max(20, 0.58 * median))
+    upper = int(min(220, 1.33 * median))
     if upper <= lower:
-        upper = lower + 45
+        upper = lower + 40
 
     edges = cv2.Canny(blurred, lower, upper)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < min_area or area > max_area:
-            continue
+    # Hypothesis Stream 3: Bright/Dark Solid Body Segmentation
+    _, bright_mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bright_mask = cv2.morphologyEx(bright_mask, cv2.MORPH_OPEN, kernel)
 
-        hull = cv2.convexHull(contour)
-        hull_area = cv2.contourArea(hull)
-        if hull_area <= 0 or (area / hull_area) < 0.78:
-            continue
+    for binary_map in (closed, bright_mask):
+        contours, _ = cv2.findContours(binary_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < min_area or area > max_area:
+                continue
 
-        x, y, w, h = cv2.boundingRect(hull)
-        if w < 24 or h < 24:
-            continue
-        if not (0.72 <= (w / float(h)) <= 1.38):
-            continue
-        if (area / float(w * h)) < 0.56:
-            continue
+            hull = cv2.convexHull(contour)
+            hull_area = cv2.contourArea(hull)
+            if hull_area <= 0 or (area / hull_area) < 0.72:
+                continue
 
-        raw_boxes.append((int(x), int(y), int(w), int(h)))
+            x, y, w, h = cv2.boundingRect(hull)
+            if w < 16 or h < 16:
+                continue
+            if not (0.68 <= (w / float(h)) <= 1.45):
+                continue
+            if (area / float(w * h)) < 0.50:
+                continue
+
+            raw_boxes.append((int(x), int(y), int(w), int(h)))
 
     return raw_boxes
 
@@ -120,15 +125,15 @@ def detect_dice_in_frame(frame):
     verified = []
 
     for (x, y, w, h) in raw_boxes:
-        pad_x = max(1, int(w * 0.02))
-        pad_y = max(1, int(h * 0.02))
+        pad_x = max(1, int(w * 0.03))
+        pad_y = max(1, int(h * 0.03))
         x1 = max(0, x - pad_x)
         y1 = max(0, y - pad_y)
         x2 = min(small_frame.shape[1], x + w + pad_x)
         y2 = min(small_frame.shape[0], y + h + pad_y)
 
         crop = small_frame[y1:y2, x1:x2]
-        is_die, _, conf = verify_and_classify_die(crop, min_die_prob=0.82)
+        is_die, _, conf = verify_and_classify_die(crop, min_die_prob=0.62)
         if is_die:
             verified.append((
                 int(x1 / scale),

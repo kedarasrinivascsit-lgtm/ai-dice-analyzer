@@ -176,9 +176,9 @@ def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracke
     candidate_boxes = []
 
     for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
-        if dw >= 24 and dh >= 24 and dw <= w * 0.42 and dh <= h * 0.42:
+        if dw >= 16 and dh >= 16 and dw <= w * 0.45 and dh <= h * 0.45:
             aspect = dw / float(max(dh, 1))
-            if 0.75 <= aspect <= 1.34:
+            if 0.68 <= aspect <= 1.45:
                 candidate_boxes.append((dx, dy, dw, dh, 0))
 
     if not candidate_boxes:
