@@ -110,19 +110,32 @@ def rectify_top_face(crop_bgr):
     return cv2.resize(trimmed, (RECT_SIZE, RECT_SIZE), interpolation=interp)
 
 
+def _is_light_die_body(blurred_gray):
+    """
+    Determines whether the die body is lighter than its pips (white die / dark pips)
+    or darker than its pips (blue/colored die / white pips) by comparing the
+    inner margin ring (where no pips sit) against the extreme pip intensity.
+    """
+    ring = np.zeros_like(blurred_gray, dtype=bool)
+    ring[10 : RECT_SIZE - 10, 10 : RECT_SIZE - 10] = True
+    ring[22 : RECT_SIZE - 22, 22 : RECT_SIZE - 22] = False
+    body_tone = float(np.median(blurred_gray[ring]))
+
+    core = blurred_gray[20 : RECT_SIZE - 20, 20 : RECT_SIZE - 20]
+    p5, p95 = np.percentile(core, [5, 95])
+    # Whichever extreme is further from the margin body color represents the pips
+    return abs(body_tone - p5) >= abs(p95 - body_tone)
+
+
 def extract_rectified_pips(rect_bgr):
     """
     Extracts circular pips inside the rectified 128x128 top face using
-    multi-threshold consensus (Otsu + Adaptive + CLAHE).
+    polarity-aware multi-threshold consensus (Otsu + Adaptive + CLAHE).
     """
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    p75 = float(np.percentile(blurred, 75))
-    p25 = float(np.percentile(blurred, 25))
-    p50 = float(np.percentile(blurred, 50))
-    is_light_die = abs(p75 - p50) <= abs(p25 - p50)
-
+    is_light_die = _is_light_die_body(blurred)
     inv_flag = cv2.THRESH_BINARY_INV if is_light_die else cv2.THRESH_BINARY
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4)).apply(blurred)
 
@@ -444,7 +457,7 @@ def get_die_gate_classifier():
     return _GATE_CLASSIFIER
 
 
-def verify_and_classify_die(crop_bgr, min_die_prob=0.58):
+def verify_and_classify_die(crop_bgr, min_die_prob=0.52):
     """
     End-to-end ML + geometric verifier tuned for real camera frames:
     1. Tests full crop and upper top-face sub-crop (isolates top face from 3D side faces)

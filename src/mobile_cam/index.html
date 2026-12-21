@@ -708,36 +708,106 @@
         if (runCvNow) lastCvTime = now;
 
         if (appMode === "dice") {
-          // Periodically send frame to OpenCV for strict canonical d6 verification (keeps 25-30 FPS)
-          if (now - lastSendTimestamp > 1400) {
+          // Track stationary candidate dice smoothly between OpenCV server verifications
+          if (runCvNow) {
+            const cands = detectVerifiedDiceCandidates(ow, oh);
+            updateTrackedDice(cands);
+          }
+
+          // Reconcile server-verified faces with persistent local tracks (grace window prevents 2 -> 0 flicker)
+          if (serverDetections.length > 0) {
+            const matchedTrackIds = new Set();
+            serverDetections.forEach((sd) => {
+              if (sd.face === null || sd.face === undefined) return;
+              const sxNorm = sd.x * ow, syNorm = sd.y * oh, swNorm = sd.w * ow, shNorm = sd.h * oh;
+              let bestTrack = null;
+              let bestDist = Math.max(36, swNorm * 0.9);
+
+              for (const t of trackedDice) {
+                const d = Math.hypot((t.x + t.w * 0.5) - (sxNorm + swNorm * 0.5), (t.y + t.h * 0.5) - (syNorm + shNorm * 0.5));
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestTrack = t;
+                }
+              }
+
+              if (bestTrack) {
+                bestTrack.x = bestTrack.x * 0.4 + sxNorm * 0.6;
+                bestTrack.y = bestTrack.y * 0.4 + syNorm * 0.6;
+                bestTrack.w = bestTrack.w * 0.4 + swNorm * 0.6;
+                bestTrack.h = bestTrack.h * 0.4 + shNorm * 0.6;
+                bestTrack.face = sd.face;
+                bestTrack.serverMisses = 0;
+                bestTrack.misses = 0;
+                bestTrack.hits = Math.max(bestTrack.hits, 4);
+                matchedTrackIds.add(bestTrack.id);
+              } else {
+                const created = {
+                  id: nextDieId++,
+                  x: sxNorm,
+                  y: syNorm,
+                  w: swNorm,
+                  h: shNorm,
+                  hits: 4,
+                  misses: 0,
+                  serverMisses: 0,
+                  stableFrames: 6,
+                  face: sd.face
+                };
+                trackedDice.push(created);
+                matchedTrackIds.add(created.id);
+              }
+            });
+
+            // Keep previously locked dice for up to 3 server cycles unless they moved
+            trackedDice.forEach((t) => {
+              if (!matchedTrackIds.has(t.id) && t.face !== null) {
+                t.serverMisses = (t.serverMisses || 0) + 1;
+                if (t.serverMisses > 3) {
+                  t.face = null;
+                }
+              }
+            });
+            serverDetections = [];
+          }
+
+          if (now - lastSendTimestamp > 1100) {
             sendDiceFrameToServer(now);
           }
 
-          serverDetections.forEach((sd, idx) => {
-            if (sd.face === null || sd.face === undefined) return;
-            const bx = sd.x * canvas.width;
-            const by = sd.y * canvas.height;
-            const bw = sd.w * canvas.width;
-            const bh = sd.h * canvas.height;
+          const visibleTracks = trackedDice.filter(t => t.hits >= 3 || t.face !== null);
+          visibleTracks.forEach((t, idx) => {
+            const bx = t.x * sx;
+            const by = t.y * sy;
+            const bw = t.w * sx;
+            const bh = t.h * sy;
+            const isLocked = t.face !== null && t.face !== undefined;
 
-            ctx.strokeStyle = "#00ff66";
-            ctx.lineWidth = 3;
+            ctx.strokeStyle = isLocked ? "#00ff66" : "#ffd60a";
+            ctx.lineWidth = isLocked ? 4 : 3;
             ctx.strokeRect(bx, by, bw, bh);
 
-            ctx.fillStyle = "#00ff66";
-            ctx.font = "bold 16px sans-serif";
-            ctx.fillText(`#${idx + 1} Face: ${sd.face} LOCKED`, bx, Math.max(22, by - 6));
+            const label = isLocked ? `#${idx + 1} Face: ${t.face} LOCKED` : `#${idx + 1} Stabilizing...`;
+            ctx.fillStyle = "rgba(0, 0, 0, 0.72)";
+            ctx.fillRect(bx, Math.max(4, by - 25), isLocked ? 148 : 132, 21);
+            ctx.fillStyle = isLocked ? "#00ff66" : "#ffd60a";
+            ctx.font = "bold 15px sans-serif";
+            ctx.fillText(label, bx + 4, Math.max(19, by - 9));
           });
 
-          ctx.fillStyle = "rgba(0,0,0,0.62)";
-          ctx.fillRect(8, 8, 305, 54);
+          const lockedTracks = visibleTracks.filter(t => t.face !== null && t.face !== undefined);
+          const lockedFaces = lockedTracks.map(t => t.face).sort((a, b) => a - b);
+
+          ctx.fillStyle = "rgba(0,0,0,0.68)";
+          ctx.fillRect(8, 8, 315, 56);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
-          const verifiedCnt = serverDetections.filter(d => d.face !== null && d.face !== undefined).length;
-          ctx.fillText(`Verified Dice: ${verifiedCnt} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
+          ctx.fillText(`Verified Dice: ${lockedTracks.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
           ctx.fillStyle = "#00ff66";
-          const modeLabel = commonFaceText ? `Common: ${commonFaceText} | ${fps.toFixed(1)} FPS` : `Stream: ${fps.toFixed(1)} FPS`;
-          ctx.fillText(modeLabel, 16, 48);
+          const line2 = lockedFaces.length > 0
+            ? `Common: ${lockedFaces.join(", ")} | ${fps.toFixed(1)} FPS`
+            : `Stream: ${fps.toFixed(1)} FPS`;
+          ctx.fillText(line2, 16, 48);
         } else {
           const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
           const rx = (canvas.width - roiW) / 2, ry = (canvas.height - roiH) / 2;
