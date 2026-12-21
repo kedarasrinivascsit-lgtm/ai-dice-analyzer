@@ -40,39 +40,37 @@ def prepare_image(image):
 
 def verify_die_surface(gray):
     """
-    Ensures the crop actually has a clean, uniform die-face surface
-    (rejects patterned objects, text, fingers, and background clutter).
+    Ensures the candidate has a clean, uniform die-face material
+    (rejects textured backgrounds, text, skin, keyboards, and cluttered objects).
     """
-    margin = int(WARP_SIZE * 0.10)
+    margin = int(WARP_SIZE * 0.12)
     core = gray[margin : WARP_SIZE - margin, margin : WARP_SIZE - margin]
     if core.size == 0:
         return False
 
-    # Dominant surface tone (75th percentile for light dice, 25th for dark dice)
     p75 = float(np.percentile(core, 75))
     p25 = float(np.percentile(core, 25))
     p50 = float(np.percentile(core, 50))
 
-    # Pick whichever tone represents the flat die body (closer to median)
     body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
-    uniform_ratio = float(np.mean(np.abs(core.astype(np.float32) - body_tone) <= 32.0))
+    uniform_ratio = float(np.mean(np.abs(core.astype(np.float32) - body_tone) <= 28.0))
 
-    # At least 58% of the die face must be flat, uniform die material
-    return uniform_ratio >= 0.58
+    # At least 62% of the inner face must be clean, uniform die material
+    return uniform_ratio >= 0.62
 
 
 def create_threshold_masks(gray):
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     masks = []
 
-    # Method 1: Adaptive Gaussian (uneven lighting/shadows)
+    # Method 1: Adaptive Gaussian
     adaptive = cv2.adaptiveThreshold(
         blurred,
         255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         31,
-        8,
+        9,
     )
     masks.append(adaptive)
 
@@ -85,7 +83,7 @@ def create_threshold_masks(gray):
     )
     masks.append(otsu)
 
-    # Method 3: CLAHE + Adaptive (low-contrast pips on bright top faces)
+    # Method 3: CLAHE + Adaptive
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(blurred)
     clahe_adaptive = cv2.adaptiveThreshold(
@@ -94,7 +92,7 @@ def create_threshold_masks(gray):
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         31,
-        10,
+        11,
     )
     masks.append(clahe_adaptive)
 
@@ -109,13 +107,13 @@ def extract_pips(mask, gray=None):
     )
 
     pips = []
-    margin = int(WARP_SIZE * 0.06)
+    margin = int(WARP_SIZE * 0.08)
     center_xy = WARP_SIZE / 2.0
-    max_corner_radius = WARP_SIZE * 0.58  # Excludes dark background outside rounded die corners
+    max_corner_radius = WARP_SIZE * 0.55
 
     for contour in contours:
         area = cv2.contourArea(contour)
-        if not 28 <= area <= 820:
+        if not 32 <= area <= 780:
             continue
 
         perimeter = cv2.arcLength(contour, True)
@@ -123,15 +121,15 @@ def extract_pips(mask, gray=None):
             continue
 
         circularity = 4.0 * np.pi * area / (perimeter * perimeter)
-        if circularity < 0.60:
+        if circularity < 0.65:
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
-        if w < 5 or h < 5:
+        if w < 6 or h < 6:
             continue
 
         ratio = w / float(h)
-        if not 0.48 <= ratio <= 2.30:
+        if not 0.52 <= ratio <= 2.15:
             continue
 
         if (
@@ -145,7 +143,6 @@ def extract_pips(mask, gray=None):
         cx = x + w / 2.0
         cy = y + h / 2.0
 
-        # Reject corner artifacts outside the rounded square of the die
         if np.hypot(cx - center_xy, cy - center_xy) > max_corner_radius:
             continue
 
@@ -162,8 +159,7 @@ def extract_pips(mask, gray=None):
                 local_brightness = float(np.percentile(patch, 80))
                 pip_darkness = float(np.percentile(pip_patch, 25))
 
-        # Require real contrast between the pip center and its surrounding face surface
-        if (local_brightness - pip_darkness) < 28.0:
+        if (local_brightness - pip_darkness) < 34.0:
             continue
 
         pips.append({
@@ -175,11 +171,11 @@ def extract_pips(mask, gray=None):
             "brightness": local_brightness,
         })
 
-    if len(pips) >= 3:
+    if len(pips) >= 2:
         median_area = float(np.median([p["area"] for p in pips]))
         pips = [
             p for p in pips
-            if 0.40 * median_area <= p["area"] <= 2.20 * median_area
+            if 0.45 * median_area <= p["area"] <= 1.95 * median_area
         ]
 
     return pips
@@ -195,12 +191,100 @@ def remove_duplicates(pips):
         duplicate = False
         for existing in result:
             distance = np.hypot(pip["x"] - existing["x"], pip["y"] - existing["y"])
-            if distance < 10:
+            if distance < 11:
                 duplicate = True
                 break
         if not duplicate:
             result.append(pip)
     return result
+
+
+def validate_canonical_d6_pattern(group):
+    """
+    Verifies that pip coordinates match a real standard 6-sided die face (1..6),
+    rejecting random non-dice dots, screws, or background blemishes.
+    """
+    count = len(group)
+    if not 1 <= count <= 6:
+        return 0.0
+
+    pts = np.array([[p["x"], p["y"]] for p in group], dtype=np.float32)
+    face_center = np.array([WARP_SIZE * 0.5, WARP_SIZE * 0.5], dtype=np.float32)
+
+    if count == 1:
+        # Face 1 pip must sit near the middle of the die face
+        dist_from_center = float(np.linalg.norm(pts[0] - face_center))
+        if dist_from_center > WARP_SIZE * 0.24:
+            return 0.0
+        return float(np.clip(1.0 - (dist_from_center / (WARP_SIZE * 0.35)), 0.65, 1.0))
+
+    span_x = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+    span_y = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    diag_span = float(np.hypot(span_x, span_y))
+    if diag_span < WARP_SIZE * 0.22:
+        return 0.0
+
+    if count == 2:
+        # Face 2 pips must be well separated diagonally or along an axis
+        d = float(np.linalg.norm(pts[0] - pts[1]))
+        if d < WARP_SIZE * 0.24 or d > WARP_SIZE * 0.85:
+            return 0.0
+        return 0.88
+
+    if count == 3:
+        # Face 3 pips are collinear along a diagonal (middle pip sits on the line between outer two)
+        dists = [
+            (0, 1, float(np.linalg.norm(pts[0] - pts[1]))),
+            (0, 2, float(np.linalg.norm(pts[0] - pts[2]))),
+            (1, 2, float(np.linalg.norm(pts[1] - pts[2]))),
+        ]
+        dists.sort(key=lambda t: t[2], reverse=True)
+        i_a, i_b, outer_dist = dists[0]
+        i_mid = 3 - (i_a + i_b)
+        ab = pts[i_b] - pts[i_a]
+        ab_len = max(float(np.linalg.norm(ab)), 1.0)
+        perp_dist = abs(float(np.cross(ab, pts[i_mid] - pts[i_a]))) / ab_len
+        if perp_dist > outer_dist * 0.22:
+            return 0.0
+        return float(np.clip(1.0 - (perp_dist / (outer_dist * 0.30)), 0.70, 1.0))
+
+    if count == 4:
+        # Face 4 pips form 4 corners of a square/parallelogram (none near the group center)
+        if span_x < WARP_SIZE * 0.22 or span_y < WARP_SIZE * 0.20:
+            return 0.0
+        centroid = np.mean(pts, axis=0)
+        radii = np.linalg.norm(pts - centroid, axis=1)
+        if np.min(radii) < diag_span * 0.28:
+            return 0.0
+        return 0.90
+
+    if count == 5:
+        # Face 5 = 4 outer corner pips + 1 pip near the centroid of the 4 corners
+        centroid = np.mean(pts, axis=0)
+        radii = np.linalg.norm(pts - centroid, axis=1)
+        center_idx = int(np.argmin(radii))
+        outer_pts = np.delete(pts, center_idx, axis=0)
+        outer_centroid = np.mean(outer_pts, axis=0)
+        center_offset = float(np.linalg.norm(pts[center_idx] - outer_centroid))
+        if center_offset > diag_span * 0.22:
+            return 0.0
+        outer_radii = np.linalg.norm(outer_pts - outer_centroid, axis=1)
+        if np.min(outer_radii) < diag_span * 0.26:
+            return 0.0
+        return 0.92
+
+    if count == 6:
+        # Face 6 = 2 parallel rows/columns of 3 pips
+        if span_x < WARP_SIZE * 0.22 or span_y < WARP_SIZE * 0.22:
+            return 0.0
+        centroid = np.mean(pts, axis=0)
+        # No pip should sit directly on the dead center of a 6-face
+        min_center_dist = float(np.min(np.linalg.norm(pts - centroid, axis=1)))
+        if min_center_dist < diag_span * 0.14:
+            return 0.0
+        return 0.90
+
+    return 0.0
 
 
 def validate_group(group):
@@ -218,12 +302,12 @@ def validate_group(group):
             for j in range(i + 1, len(centers)):
                 distances.append(np.linalg.norm(centers[i] - centers[j]))
 
-        if min(distances) < 11:
+        if min(distances) < 12:
             return 0.0
 
         span_x = float(np.max(centers[:, 0]) - np.min(centers[:, 0]))
         span_y = float(np.max(centers[:, 1]) - np.min(centers[:, 1]))
-        if span_x > WARP_SIZE * 0.76 or span_y > WARP_SIZE * 0.76:
+        if span_x > WARP_SIZE * 0.74 or span_y > WARP_SIZE * 0.74:
             return 0.0
 
     mean_area = float(np.mean(areas))
@@ -231,21 +315,26 @@ def validate_group(group):
         return 0.0
 
     area_variation = float(np.std(areas) / mean_area)
-    if area_variation > 0.50:
+    if area_variation > 0.45:
+        return 0.0
+
+    pattern_score = validate_canonical_d6_pattern(group)
+    if pattern_score < 0.65:
         return 0.0
 
     shape_score = float(np.mean(circularities))
     size_score = 1.0 - min(area_variation, 1.0)
 
-    return float(np.clip(0.55 * shape_score + 0.45 * size_score, 0.0, 1.0))
+    return float(
+        np.clip(
+            0.35 * shape_score + 0.25 * size_score + 0.40 * pattern_score,
+            0.0,
+            1.0,
+        )
+    )
 
 
 def _separate_bright_top_face(pips):
-    """
-    If a 3D die shows e.g. 5 pips on the illuminated top face + 1 pip on a
-    shaded side face (total 6 pips), separates the brighter upper top-face group
-    so a 5 is never miscounted as 6.
-    """
     if len(pips) < 2:
         return None
 
@@ -253,62 +342,44 @@ def _separate_bright_top_face(pips):
     max_b = float(np.max(brights))
     min_b = float(np.min(brights))
 
-    # Significant illumination difference between top face and shaded side face
-    if (max_b - min_b) >= 20.0:
+    if (max_b - min_b) >= 18.0:
         cutoff = (max_b + min_b) * 0.5
         top_cand = [p for p in pips if p["brightness"] >= cutoff]
         side_cand = [p for p in pips if p["brightness"] < cutoff]
         if 1 <= len(top_cand) <= 6 and len(side_cand) >= 1:
             if np.mean([p["y"] for p in top_cand]) <= np.mean([p["y"] for p in side_cand]) + 15.0:
-                if validate_group(top_cand) >= 0.62:
+                if validate_group(top_cand) >= 0.68:
                     return top_cand
 
     return None
 
 
 def select_top_face_pips(pips):
-    """
-    Separates physical TOP-face pips from shaded side-face pips using:
-    1. Illumination + orientation split (prevents 5 top + 1 side from becoming 6)
-    2. Perspective foreshortening check (top-face pips have w/h >= 1.24)
-    3. Single-face top-down check when all pips share uniform face lighting
-    4. Spatial + surface-brightness k-means clustering fallback
-    """
     n = len(pips)
     if n == 0:
         return None
     if n == 1:
-        return pips
+        return pips if validate_group(pips) >= 0.68 else None
 
-    # First check if pips split into a bright top face and a shaded side face
     split_top = _separate_bright_top_face(pips)
     if split_top is not None:
         return split_top
 
-    # Check angled 3D foreshortening: top-face pips are wider than tall (ratio >= 1.24)
     horizontal_pips = [p for p in pips if p["ratio"] >= 1.24]
     vertical_or_round = [p for p in pips if p["ratio"] < 1.15]
     if 1 <= len(horizontal_pips) <= 6 and len(vertical_or_round) >= 1:
         mean_y = float(np.mean([p["y"] for p in horizontal_pips]))
-        if mean_y <= WARP_SIZE * 0.70 and validate_group(horizontal_pips) >= 0.62:
+        if mean_y <= WARP_SIZE * 0.70 and validate_group(horizontal_pips) >= 0.68:
             return horizontal_pips
 
     centers = np.array([[p["x"], p["y"]] for p in pips], dtype=np.float32)
     span_x = float(np.max(centers[:, 0]) - np.min(centers[:, 0]))
     span_y = float(np.max(centers[:, 1]) - np.min(centers[:, 1]))
 
-    # Single visible face (top-down view with uniform lighting)
     if n <= 6 and span_x <= WARP_SIZE * 0.68 and span_y <= WARP_SIZE * 0.68:
-        if validate_group(pips) >= 0.62:
+        if validate_group(pips) >= 0.68:
             return pips
 
-    if len(horizontal_pips) > 6:
-        horizontal_pips.sort(key=lambda p: (p["y"] + abs(p["x"] - WARP_SIZE * 0.5) * 0.5))
-        trimmed = horizontal_pips[:6]
-        if validate_group(trimmed) >= 0.62:
-            return trimmed
-
-    # Spatial + surface brightness k-means clustering fallback
     features = np.array(
         [[p["x"], p["y"], p["ratio"] * 60.0, p["brightness"] * 0.50] for p in pips],
         dtype=np.float32,
@@ -342,7 +413,7 @@ def select_top_face_pips(pips):
 
         for group in groups:
             geom = validate_group(group)
-            if geom < 0.62:
+            if geom < 0.68:
                 continue
 
             mean_y = float(np.mean([p["y"] for p in group]))
@@ -372,7 +443,7 @@ def recognize_from_mask(mask, gray):
 
     count = len(top_group)
     confidence = validate_group(top_group)
-    if not 1 <= count <= 6 or confidence < 0.62:
+    if not 1 <= count <= 6 or confidence < 0.68:
         return None
 
     return {
@@ -392,7 +463,6 @@ def recognize_face(die_image):
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
-        # Reject non-dice background objects before counting pips
         if not verify_die_surface(gray):
             result["status"] = "NON_DIE_SURFACE"
             return result
@@ -414,33 +484,22 @@ def recognize_face(die_image):
         for candidate in candidates:
             counts.setdefault(candidate["count"], []).append(candidate["confidence"])
 
-        # Priority 1: Multi-method consensus (>= 2 threshold masks agree)
+        # Require >= 2 threshold methods to agree so random noise never locks a false face
         accepted = [
             (count, scores)
             for count, scores in counts.items()
             if len(scores) >= 2
         ]
 
-        if accepted:
-            accepted.sort(
-                key=lambda item: (len(item[1]), np.mean(item[1])),
-                reverse=True,
-            )
-            count, scores = accepted[0]
-            confidence = float(np.mean(scores))
-        else:
-            # Priority 2: Single high-confidence method fallback (>= 0.72)
-            strong_single = [
-                (count, scores)
-                for count, scores in counts.items()
-                if max(scores) >= 0.72
-            ]
-            if not strong_single:
-                return result
+        if not accepted:
+            return result
 
-            strong_single.sort(key=lambda item: max(item[1]), reverse=True)
-            count, scores = strong_single[0]
-            confidence = float(max(scores))
+        accepted.sort(
+            key=lambda item: (len(item[1]), np.mean(item[1])),
+            reverse=True,
+        )
+        count, scores = accepted[0]
+        confidence = float(np.mean(scores))
 
         result["face"] = int(count)
         result["dots"] = int(count)

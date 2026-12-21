@@ -708,85 +708,36 @@
         if (runCvNow) lastCvTime = now;
 
         if (appMode === "dice") {
-          if (runCvNow) {
-            const candidates = detectVerifiedDiceCandidates(ow, oh);
-            updateTrackedDice(candidates);
-          }
-
-          const activeDice = trackedDice.filter(t => t.hits >= 3);
-
-          // If browser grid didn't lock yet, adopt verified boxes returned by OpenCV
-          if (activeDice.length === 0 && serverDetections.length > 0) {
-            for (const sd of serverDetections) {
-              trackedDice.push({
-                id: nextDieId++,
-                x: sd.x * ow,
-                y: sd.y * oh,
-                w: sd.w * ow,
-                h: sd.h * oh,
-                hits: 4,
-                misses: 0,
-                stableFrames: 6,
-                face: sd.face
-              });
-            }
-          } else if (serverDetections.length > 0) {
-            for (const track of activeDice) {
-              const nx = (track.x + track.w / 2) / ow;
-              const ny = (track.y + track.h / 2) / oh;
-              let bestSrv = null, bestD = 0.20;
-              for (const sd of serverDetections) {
-                const d = Math.hypot((sd.x + sd.w / 2) - nx, (sd.y + sd.h / 2) - ny);
-                if (d < bestD) {
-                  bestD = d;
-                  bestSrv = sd;
-                }
-              }
-              if (bestSrv && bestSrv.face !== null) {
-                track.face = bestSrv.face;
-              }
-            }
-            if (activeDice.length === serverDetections.length && activeDice.every(t => t.face === null)) {
-              const sortedTracks = [...activeDice].sort((a, b) => a.x - b.x);
-              const sortedSrv = [...serverDetections].sort((a, b) => a.x - b.x);
-              sortedTracks.forEach((t, i) => {
-                if (sortedSrv[i].face !== null) t.face = sortedSrv[i].face;
-              });
-            }
-          }
-
-          // Auto-send when tracked dice stabilize, OR periodic OpenCV scan every 3.5s
-          const allSteady = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 5);
-          const needsFace = activeDice.some(t => t.face === null);
-          if ((allSteady && needsFace && (now - lastSendTimestamp > 2000)) ||
-              (activeDice.length === 0 && (now - lastSendTimestamp > 3500))) {
+          // Periodically send frame to OpenCV for strict canonical d6 verification (keeps 25-30 FPS)
+          if (now - lastSendTimestamp > 1400) {
             sendDiceFrameToServer(now);
           }
 
-          activeDice.forEach((t, idx) => {
-            const hasVerifiedFace = t.face !== null;
-            ctx.strokeStyle = hasVerifiedFace ? "#00ff66" : "#ffcc00";
-            ctx.lineWidth = 3;
-            ctx.strokeRect(t.x * sx, t.y * sy, t.w * sx, t.h * sy);
+          serverDetections.forEach((sd, idx) => {
+            if (sd.face === null || sd.face === undefined) return;
+            const bx = sd.x * canvas.width;
+            const by = sd.y * canvas.height;
+            const bw = sd.w * canvas.width;
+            const bh = sd.h * canvas.height;
 
-            ctx.fillStyle = hasVerifiedFace ? "#00ff66" : "#ffcc00";
+            ctx.strokeStyle = "#00ff66";
+            ctx.lineWidth = 3;
+            ctx.strokeRect(bx, by, bw, bh);
+
+            ctx.fillStyle = "#00ff66";
             ctx.font = "bold 16px sans-serif";
-            const tag = hasVerifiedFace
-              ? `#${idx + 1} Face: ${t.face} LOCKED`
-              : `#${idx + 1} ${t.stableFrames >= 5 ? "Reading..." : "Hold"}`;
-            ctx.fillText(tag, t.x * sx, Math.max(22, t.y * sy - 6));
+            ctx.fillText(`#${idx + 1} Face: ${sd.face} LOCKED`, bx, Math.max(22, by - 6));
           });
 
           ctx.fillStyle = "rgba(0,0,0,0.62)";
           ctx.fillRect(8, 8, 305, 54);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
-          const lockedCnt = activeDice.filter(t => t.face !== null).length;
-          ctx.fillText(`Dice: ${activeDice.length} | Verified: ${lockedCnt} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
+          const verifiedCnt = serverDetections.filter(d => d.face !== null && d.face !== undefined).length;
+          ctx.fillText(`Verified Dice: ${verifiedCnt} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
           ctx.fillStyle = "#00ff66";
           const modeLabel = commonFaceText ? `Common: ${commonFaceText} | ${fps.toFixed(1)} FPS` : `Stream: ${fps.toFixed(1)} FPS`;
           ctx.fillText(modeLabel, 16, 48);
-
         } else {
           const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
           const rx = (canvas.width - roiW) / 2, ry = (canvas.height - roiH) / 2;

@@ -175,21 +175,11 @@ def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracke
     h, w = bgr_image.shape[:2]
     candidate_boxes = []
 
-    if client_boxes:
-        for box in client_boxes:
-            dx = int(round(box["x"] * w))
-            dy = int(round(box["y"] * h))
-            dw = int(round(box["w"] * w))
-            dh = int(round(box["h"] * h))
-            if dw >= 22 and dh >= 22:
-                candidate_boxes.append((dx, dy, dw, dh, int(box.get("js_pips", 0))))
-
-    if not candidate_boxes:
-        for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
-            if dw >= 24 and dh >= 24 and dw <= w * 0.42 and dh <= h * 0.42:
-                aspect = dw / float(max(dh, 1))
-                if 0.74 <= aspect <= 1.35:
-                    candidate_boxes.append((dx, dy, dw, dh, 0))
+    for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
+        if dw >= 24 and dh >= 24 and dw <= w * 0.42 and dh <= h * 0.42:
+            aspect = dw / float(max(dh, 1))
+            if 0.75 <= aspect <= 1.34:
+                candidate_boxes.append((dx, dy, dw, dh, 0))
 
     if not candidate_boxes:
         return []
@@ -241,80 +231,6 @@ def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracke
 
     return items
 
-
-def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracker=False):
-    if bgr_image is None or bgr_image.size == 0:
-        return []
-
-    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
-    h, w = bgr_image.shape[:2]
-    candidate_boxes = []
-
-    if client_boxes:
-        for box in client_boxes:
-            dx = int(round(box["x"] * w))
-            dy = int(round(box["y"] * h))
-            dw = int(round(box["w"] * w))
-            dh = int(round(box["h"] * h))
-            if dw >= 20 and dh >= 20:
-                candidate_boxes.append((dx, dy, dw, dh, int(box.get("js_pips", 0))))
-
-    if not candidate_boxes:
-        for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
-            if dw >= 22 and dh >= 22 and dw <= w * 0.45 and dh <= h * 0.45:
-                aspect = dw / float(max(dh, 1))
-                if 0.68 <= aspect <= 1.48:
-                    candidate_boxes.append((dx, dy, dw, dh, 0))
-
-    if not candidate_boxes:
-        return []
-
-    candidate_boxes.sort(key=lambda b: (b[1] // max(25, h // 12), b[0]))
-
-    tracker = None
-    if use_tracker:
-        if "server_dice_tracker" not in st.session_state:
-            st.session_state["server_dice_tracker"] = DiceTracker(max_distance=90, max_missing=5)
-        tracker = st.session_state["server_dice_tracker"]
-        tracker.update([(b[0], b[1], b[2], b[3]) for b in candidate_boxes[:max_dice]])
-
-    items = []
-    for (dx, dy, dw, dh, js_pips) in candidate_boxes[:max_dice]:
-        face, conf = _recognize_single_die_crop(
-            bgr_image, corrected, dx, dy, dw, dh, js_pips=js_pips
-        )
-        if face is None:
-            continue
-
-        stable_face = face
-        if tracker is not None:
-            cx, cy = dx + dw // 2, dy + dh // 2
-            best_tid = None
-            best_dist = 90.0
-            for tid, tinfo in tracker.tracks.items():
-                tx, ty = tinfo["center"]
-                dist = float(np.hypot(cx - tx, cy - ty))
-                if dist < best_dist:
-                    best_dist = dist
-                    best_tid = tid
-            if best_tid is not None and hasattr(tracker, "record_face"):
-                stable_face = tracker.record_face(best_tid, face)
-
-        items.append({
-            "id": len(items) + 1,
-            "face": int(stable_face),
-            "confidence": conf,
-            "status": "VALIDATED",
-            "norm_box": {
-                "x": round(dx / float(w), 4),
-                "y": round(dy / float(h), 4),
-                "w": round(dw / float(w), 4),
-                "h": round(dh / float(h), 4),
-                "face": int(stable_face),
-            },
-        })
-
-    return items
 
 
 # --- Cup Shake Physics & Trajectory Estimator ---

@@ -1,13 +1,5 @@
 import cv2
 import numpy as np
-import time
-from pathlib import Path
-
-
-DEBUG_DIR = Path(__file__).resolve().parents[2] / "results" / "live_detector_debug"
-DEBUG_ENABLED = False
-DEBUG_INTERVAL = 2.0
-_last_debug_time = 0.0
 
 
 def non_max_suppression(detections, threshold=0.45):
@@ -66,7 +58,7 @@ def detect_pip_centers(mask, min_area, max_area):
             continue
 
         circularity = 4.0 * np.pi * area / (perimeter * perimeter)
-        if circularity < 0.58:
+        if circularity < 0.62:
             continue
 
         x, y, w, h = cv2.boundingRect(contour)
@@ -77,7 +69,7 @@ def detect_pip_centers(mask, min_area, max_area):
         centers.append((x + w / 2.0, y + h / 2.0))
         areas.append(area)
 
-    if len(areas) >= 2 and (max(areas) / max(min(areas), 1.0)) > 3.2:
+    if len(areas) >= 2 and (max(areas) / max(min(areas), 1.0)) > 2.8:
         return []
 
     return centers
@@ -85,7 +77,7 @@ def detect_pip_centers(mask, min_area, max_area):
 
 def filter_interior_pips(mask, min_area, max_area):
     h_m, w_m = mask.shape[:2]
-    margin = max(2, int(min(w_m, h_m) * 0.06))
+    margin = max(2, int(min(w_m, h_m) * 0.08))
 
     interior = mask.copy()
     interior[:margin, :] = 0
@@ -96,7 +88,7 @@ def filter_interior_pips(mask, min_area, max_area):
     return detect_pip_centers(interior, min_area, max_area)
 
 
-def remove_duplicate_pips(centers, minimum_distance=4):
+def remove_duplicate_pips(centers, minimum_distance=5):
     unique = []
     for center in centers:
         duplicate = False
@@ -115,28 +107,28 @@ def inspect_pip_evidence(candidate):
         return False, {}
 
     height, width = candidate.shape[:2]
-    if width < 22 or height < 22:
+    if width < 24 or height < 24:
         return False, {}
 
     gray = cv2.cvtColor(candidate, cv2.COLOR_BGR2GRAY)
 
-    # Require a uniform die body background (rejects cluttered objects/text)
+    # Require clean, uniform die surface (>= 60%)
     p75 = float(np.percentile(gray, 75))
     p25 = float(np.percentile(gray, 25))
     p50 = float(np.percentile(gray, 50))
     body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
-    uniform_ratio = float(np.mean(np.abs(gray.astype(np.float32) - body_tone) <= 32.0))
-    if uniform_ratio < 0.56:
+    uniform_ratio = float(np.mean(np.abs(gray.astype(np.float32) - body_tone) <= 30.0))
+    if uniform_ratio < 0.60:
         return False, {"reason": "non_uniform_surface"}
 
     contrast_span = float(np.percentile(gray, 92) - np.percentile(gray, 8))
-    if contrast_span < 35.0:
+    if contrast_span < 38.0:
         return False, {"reason": "low_contrast"}
 
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
     candidate_area = width * height
-    min_pip_area = max(7.0, candidate_area * 0.0015)
-    max_pip_area = candidate_area * 0.042
+    min_pip_area = max(8.0, candidate_area * 0.0018)
+    max_pip_area = candidate_area * 0.040
 
     _, otsu_dark = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     _, otsu_light = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -151,7 +143,7 @@ def inspect_pip_evidence(candidate):
     best_otsu = dark_centers if len(dark_centers) >= len(light_centers) else light_centers
     unique_pips = remove_duplicate_pips(
         best_otsu,
-        minimum_distance=max(4.0, min(width, height) * 0.03),
+        minimum_distance=max(4.5, min(width, height) * 0.035),
     )
 
     if not (1 <= len(unique_pips) <= 12):
@@ -161,8 +153,6 @@ def inspect_pip_evidence(candidate):
 
 
 def detect_dice_in_frame(frame):
-    global _last_debug_time
-
     if frame is None or frame.size == 0:
         return []
 
@@ -178,8 +168,8 @@ def detect_dice_in_frame(frame):
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
 
     median = np.median(blurred)
-    lower = int(max(25, 0.65 * median))
-    upper = int(min(220, 1.33 * median))
+    lower = int(max(28, 0.68 * median))
+    upper = int(min(220, 1.35 * median))
     if upper <= lower:
         upper = lower + 45
 
@@ -192,7 +182,7 @@ def detect_dice_in_frame(frame):
     detections = []
     frame_area = small_frame.shape[0] * small_frame.shape[1]
     min_area = frame_area * 0.003
-    max_area = frame_area * 0.16
+    max_area = frame_area * 0.15
 
     for contour in contours:
         area = cv2.contourArea(contour)
@@ -205,23 +195,35 @@ def detect_dice_in_frame(frame):
             continue
 
         solidity = area / hull_area
-        if solidity < 0.78:
+        if solidity < 0.80:
             continue
 
         x, y, w, h = cv2.boundingRect(hull)
         if w < 24 or h < 24:
             continue
 
-        # Strict square/cuboid die aspect ratio
         ratio = w / float(h)
-        if not 0.74 <= ratio <= 1.35:
+        if not 0.75 <= ratio <= 1.34:
             continue
 
         rectangularity = area / float(w * h)
-        if rectangularity < 0.55:
+        if rectangularity < 0.58:
             continue
 
-        # Inset 2% so outer background borders are excluded
+        # Verify the object stands out from its surrounding surface (not a flat wall/skin patch)
+        pad = max(4, int(w * 0.15))
+        sx1, sy1 = max(0, x - pad), max(0, y - pad)
+        sx2, sy2 = min(small_frame.shape[1], x + w + pad), min(small_frame.shape[0], y + h + pad)
+        outer_patch = gray[sy1:sy2, sx1:sx2]
+        inner_patch = gray[y : y + h, x : x + w]
+        if outer_patch.size > inner_patch.size and inner_patch.size > 0:
+            inner_mean = float(np.mean(inner_patch))
+            outer_sum = float(np.sum(outer_patch)) - float(np.sum(inner_patch))
+            outer_cnt = max(1, outer_patch.size - inner_patch.size)
+            ring_mean = outer_sum / outer_cnt
+            if abs(inner_mean - ring_mean) < 18.0:
+                continue
+
         inset_x = max(1, int(w * 0.02))
         inset_y = max(1, int(h * 0.02))
         x1 = max(0, x + inset_x)
