@@ -10,50 +10,19 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-# --- Project Module Imports (matches live_detector.py, face_recognizer.py, live_tracker.py) ---
-try:
-    from src.live_detector import detect_dice_in_frame
-except ImportError:
-    try:
-        from live_detector import detect_dice_in_frame
-    except ImportError:
-        try:
-            from src.detector import detect_dice_in_frame
-        except ImportError:
-            from detector import detect_dice_in_frame
+# --- Project Module Imports from src/dice_detection/ ---
+from src.dice_detection.live_detector import detect_dice_in_frame
+from src.dice_detection.face_recognizer import recognize_face
+from src.dice_detection.live_tracker import DiceTracker
 
-try:
-    from src.face_recognizer import recognize_face
-except ImportError:
-    try:
-        from face_recognizer import recognize_face
-    except ImportError:
-        try:
-            from src.recognizer import recognize_face
-        except ImportError:
-            from recognizer import recognize_face
 
-try:
-    from src.live_tracker import DiceTracker
-except ImportError:
-    try:
-        from live_tracker import DiceTracker
-    except ImportError:
-        DiceTracker = None
-
-try:
-    from src.preprocessing import auto_brightness_correction
-except ImportError:
-    try:
-        from preprocessing import auto_brightness_correction
-    except ImportError:
-        def auto_brightness_correction(bgr_image, clip_hist_percent=1.0):
-            lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
-            l, a, b = cv2.split(lab)
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-            cl = clahe.apply(l)
-            merged = cv2.merge((cl, a, b))
-            return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR), 1.0
+def auto_brightness_correction(bgr_image, clip_hist_percent=1.0):
+    lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    cl = clahe.apply(l)
+    merged = cv2.merge((cl, a, b))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR), 1.0
 
 
 # --- Page Configuration ---
@@ -210,7 +179,6 @@ def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracke
     h, w = bgr_image.shape[:2]
     candidate_boxes = []
 
-    # 1. Combine live client boxes with OpenCV frame detections
     if client_boxes:
         for box in client_boxes:
             dx = int(round(box["x"] * w))
@@ -230,12 +198,10 @@ def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracke
     if not candidate_boxes:
         return []
 
-    # Sort top-to-bottom, left-to-right
     candidate_boxes.sort(key=lambda b: (b[1] // max(25, h // 12), b[0]))
 
-    # Optional temporal smoothing via DiceTracker for live streams
     tracker = None
-    if use_tracker and DiceTracker is not None:
+    if use_tracker:
         if "server_dice_tracker" not in st.session_state:
             st.session_state["server_dice_tracker"] = DiceTracker(max_distance=90, max_missing=5)
         tracker = st.session_state["server_dice_tracker"]
@@ -306,7 +272,7 @@ def simulate_cup_shake_outcome(frames, initial_faces=None):
 
 
 # --- Shared Analytics Renderer ---
-def render_frequency_section(faces, key_prefix="freq"):
+def render_frequency_section(faces):
     if not faces:
         return
     st.subheader("Face Frequency Distribution")
@@ -400,7 +366,7 @@ if page == "Live Camera":
             )
             st.success(f"Saved {len(valid_faces)} dice (Common outcome: {common_label}) to history!")
 
-        render_frequency_section(valid_faces, key_prefix="live_mobile")
+        render_frequency_section(valid_faces)
     elif st.session_state.get("live_scan_attempted", False):
         st.warning(
             "Frame captured, but pips were not clear enough yet—use the **+** zoom slider "
@@ -522,7 +488,7 @@ elif page == "Photo Upload":
                     save_analysis_record("Photo Upload", len(faces), faces)
                     st.success("Saved roll to history!")
 
-                render_frequency_section(faces, key_prefix="upload_photo")
+                render_frequency_section(faces)
             else:
                 st.warning("No clear dice faces were detected in this image.")
 
@@ -548,7 +514,7 @@ elif page == "Roll History":
             s1.metric("Total Saved Rolls", len(history))
             s2.metric("Total Dice Rolled", len(all_faces))
             s3.metric("All-Time Common Face", overall_common, f"{top_cnt} occurrences")
-            render_frequency_section(all_faces, key_prefix="history_all")
+            render_frequency_section(all_faces)
 
         df_hist = pd.DataFrame([
             {
