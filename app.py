@@ -1,7 +1,5 @@
 ﻿import base64
 import json
-import math
-import tempfile
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -12,39 +10,36 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
-# --- Project Module Imports (with resilient fallbacks) ---
+# --- Project Module Imports (matches live_detector.py, face_recognizer.py, live_tracker.py) ---
 try:
-    from src.detector import detect_dice, detect_dice_in_frame
+    from src.live_detector import detect_dice_in_frame
 except ImportError:
     try:
-        from detector import detect_dice, detect_dice_in_frame
+        from live_detector import detect_dice_in_frame
     except ImportError:
-        def detect_dice_in_frame(bgr_image):
-            gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
-            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-            _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            boxes = []
-            for c in contours:
-                x, y, w, h = cv2.boundingRect(c)
-                if 20 <= w <= 300 and 20 <= h <= 300 and 0.72 <= (w / float(max(h, 1))) <= 1.38:
-                    boxes.append((x, y, w, h))
-            return boxes
-
-        def detect_dice(image_path):
-            img = cv2.imread(str(image_path))
-            if img is None:
-                return []
-            return [img[y : y + h, x : x + w] for (x, y, w, h) in detect_dice_in_frame(img)]
+        try:
+            from src.detector import detect_dice_in_frame
+        except ImportError:
+            from detector import detect_dice_in_frame
 
 try:
-    from src.recognizer import recognize_face
+    from src.face_recognizer import recognize_face
 except ImportError:
     try:
-        from recognizer import recognize_face
+        from face_recognizer import recognize_face
     except ImportError:
-        def recognize_face(die_bgr):
-            return {"face": None, "confidence": 0.0, "status": "UNCERTAIN"}
+        try:
+            from src.recognizer import recognize_face
+        except ImportError:
+            from recognizer import recognize_face
+
+try:
+    from src.live_tracker import DiceTracker
+except ImportError:
+    try:
+        from live_tracker import DiceTracker
+    except ImportError:
+        DiceTracker = None
 
 try:
     from src.preprocessing import auto_brightness_correction
@@ -145,7 +140,7 @@ def save_analysis_record(source, total_dice, recognized_faces):
         pass
 
 
-# --- Image Decoding & Pip Recognition Pipeline ---
+# --- Image Decoding & Multi-Scale Face Consensus Pipeline ---
 def decode_b64_bgr(b64_str):
     if not b64_str:
         return None
@@ -159,156 +154,134 @@ def decode_b64_bgr(b64_str):
         return None
 
 
-def _count_inner_circular_pips(die_bgr):
-    """Counts circular pips inside the inner 88% of a die crop (ignoring rounded outer corners)."""
-    h, w = die_bgr.shape[:2]
-    margin_x = max(2, int(round(w * 0.06)))
-    margin_y = max(2, int(round(h * 0.06)))
-    inner = die_bgr[margin_y : h - margin_y, margin_x : w - margin_x]
-    if inner.size == 0:
-        return None
+def _recognize_single_die_crop(raw_bgr, corrected_bgr, dx, dy, dw, dh, js_pips=0):
+    """
+    Runs face_recognizer.recognize_face() across both original and CLAHE-corrected
+    crops at 0% and +5% margins so outer pips are never clipped and top-face pips
+    are cleanly separated from side-face pips.
+    """
+    h, w = raw_bgr.shape[:2]
+    votes = []
 
-    resized = cv2.resize(inner, (200, 200), interpolation=cv2.INTER_CUBIC)
-    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
-    enhanced = clahe.apply(gray)
-    blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
+    for img_src, weight in ((raw_bgr, 1.1), (corrected_bgr, 1.0)):
+        for pad_ratio in (0.0, 0.05):
+            px = int(round(dw * pad_ratio))
+            py = int(round(dh * pad_ratio))
+            x1 = max(0, dx - px)
+            y1 = max(0, dy - py)
+            x2 = min(w, dx + dw + px)
+            y2 = min(h, dy + dh + py)
+            crop = img_src[y1:y2, x1:x2]
+            if crop.size == 0 or crop.shape[0] < 24 or crop.shape[1] < 24:
+                continue
 
-    _, otsu_inv = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    cleaned = cv2.morphologyEx(otsu_inv, cv2.MORPH_OPEN, kernel, iterations=1)
+            res = recognize_face(crop)
+            face = res.get("face")
+            conf = float(res.get("confidence", 0.0))
+            if (
+                res.get("status") == "VALIDATED"
+                and face is not None
+                and 1 <= int(face) <= 6
+            ):
+                votes.append((int(face), conf * weight, conf))
 
-    contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    pips = 0
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < 55 or area > 2600:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        if x <= 3 or y <= 3 or (x + bw) >= 197 or (y + bh) >= 197:
-            continue
-        aspect = bw / float(max(bh, 1))
-        if aspect < 0.55 or aspect > 1.80:
-            continue
-        perimeter = cv2.arcLength(cnt, True)
-        if perimeter <= 0:
-            continue
-        circularity = 4.0 * np.pi * area / (perimeter * perimeter)
-        if circularity >= 0.52:
-            pips += 1
+    if votes:
+        face_scores = {}
+        face_raw_confs = {}
+        for f, w_conf, raw_conf in votes:
+            face_scores[f] = face_scores.get(f, 0.0) + w_conf
+            face_raw_confs.setdefault(f, []).append(raw_conf)
 
-    return pips if 1 <= pips <= 6 else None
-
-
-def _recognize_single_die_crop(corrected_bgr, dx, dy, dw, dh, js_pips=0):
-    """Recognizes die face using inner-masked pip contour detection + recognize_face()."""
-    h, w = corrected_bgr.shape[:2]
-    inset_x = int(round(dw * 0.04))
-    inset_y = int(round(dh * 0.04))
-    x1 = max(0, dx + inset_x)
-    y1 = max(0, dy + inset_y)
-    x2 = min(w, dx + dw - inset_x)
-    y2 = min(h, dy + dh - inset_y)
-    crop = corrected_bgr[y1:y2, x1:x2]
-    if crop.size == 0:
-        return None, 0.0
-
-    pip_count = _count_inner_circular_pips(crop)
-    resized = cv2.resize(crop, (240, 240), interpolation=cv2.INTER_CUBIC)
-    res = recognize_face(resized)
-    model_face = res.get("face")
-    model_conf = float(res.get("confidence", 0.0))
-    model_valid = (
-        model_face is not None
-        and 1 <= int(model_face) <= 6
-        and res.get("status") == "VALIDATED"
-    )
-
-    if pip_count is not None and model_valid:
-        if int(model_face) == pip_count:
-            return pip_count, max(model_conf, 0.92)
-        return pip_count, 0.85
-
-    if pip_count is not None:
-        return pip_count, 0.82
-
-    if model_valid:
-        return int(model_face), model_conf
+        best_face = max(face_scores.keys(), key=lambda f: face_scores[f])
+        best_conf = float(np.mean(face_raw_confs[best_face]))
+        return best_face, round(best_conf, 3)
 
     if 1 <= int(js_pips) <= 6:
-        return int(js_pips), 0.72
+        return int(js_pips), 0.68
 
     return None, 0.0
 
 
-def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6):
-    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
-    h, w = corrected.shape[:2]
-    items = []
+def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6, use_tracker=False):
+    if bgr_image is None or bgr_image.size == 0:
+        return []
 
-    # 1. Prioritize exact boxes tracked by the live mobile viewfinder
+    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
+    h, w = bgr_image.shape[:2]
+    candidate_boxes = []
+
+    # 1. Combine live client boxes with OpenCV frame detections
     if client_boxes:
-        sorted_client = sorted(client_boxes, key=lambda b: (round(b["y"] * 6), b["x"]))
-        for box in sorted_client[:max_dice]:
+        for box in client_boxes:
             dx = int(round(box["x"] * w))
             dy = int(round(box["y"] * h))
             dw = int(round(box["w"] * w))
             dh = int(round(box["h"] * h))
-            if dw < 18 or dh < 18:
-                continue
-            face, conf = _recognize_single_die_crop(
-                corrected, dx, dy, dw, dh, js_pips=box.get("js_pips", 0)
-            )
-            if face is None:
-                continue
-            items.append({
-                "id": len(items) + 1,
-                "face": face,
-                "confidence": conf,
-                "status": "VALIDATED",
-                "norm_box": {
-                    "x": round(box["x"], 4),
-                    "y": round(box["y"], 4),
-                    "w": round(box["w"], 4),
-                    "h": round(box["h"], 4),
-                    "face": face,
-                },
-            })
+            if dw >= 20 and dh >= 20:
+                candidate_boxes.append((dx, dy, dw, dh, int(box.get("js_pips", 0))))
 
-    # 2. Fallback to OpenCV frame detector
-    if not items:
-        raw_boxes = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))
-        for (dx, dy, dw, dh) in raw_boxes:
-            if dw < 22 or dh < 22 or dw > w * 0.42 or dh > h * 0.42:
-                continue
-            aspect = dw / float(max(dh, 1))
-            if aspect < 0.75 or aspect > 1.32:
-                continue
-            face, conf = _recognize_single_die_crop(corrected, dx, dy, dw, dh)
-            if face is None:
-                continue
-            items.append({
-                "id": len(items) + 1,
-                "face": face,
-                "confidence": conf,
-                "status": "VALIDATED",
-                "norm_box": {
-                    "x": round(dx / float(w), 4),
-                    "y": round(dy / float(h), 4),
-                    "w": round(dw / float(w), 4),
-                    "h": round(dh / float(h), 4),
-                    "face": face,
-                },
-            })
-            if len(items) >= max_dice:
-                break
+    if not candidate_boxes:
+        for (dx, dy, dw, dh) in detect_dice_in_frame(bgr_image):
+            if dw >= 22 and dh >= 22 and dw <= w * 0.45 and dh <= h * 0.45:
+                aspect = dw / float(max(dh, 1))
+                if 0.68 <= aspect <= 1.48:
+                    candidate_boxes.append((dx, dy, dw, dh, 0))
+
+    if not candidate_boxes:
+        return []
+
+    # Sort top-to-bottom, left-to-right
+    candidate_boxes.sort(key=lambda b: (b[1] // max(25, h // 12), b[0]))
+
+    # Optional temporal smoothing via DiceTracker for live streams
+    tracker = None
+    if use_tracker and DiceTracker is not None:
+        if "server_dice_tracker" not in st.session_state:
+            st.session_state["server_dice_tracker"] = DiceTracker(max_distance=90, max_missing=5)
+        tracker = st.session_state["server_dice_tracker"]
+        tracker.update([(b[0], b[1], b[2], b[3]) for b in candidate_boxes[:max_dice]])
+
+    items = []
+    for (dx, dy, dw, dh, js_pips) in candidate_boxes[:max_dice]:
+        face, conf = _recognize_single_die_crop(
+            bgr_image, corrected, dx, dy, dw, dh, js_pips=js_pips
+        )
+        if face is None:
+            continue
+
+        stable_face = face
+        if tracker is not None:
+            cx, cy = dx + dw // 2, dy + dh // 2
+            best_tid = None
+            best_dist = 90.0
+            for tid, tinfo in tracker.tracks.items():
+                tx, ty = tinfo["center"]
+                dist = float(np.hypot(cx - tx, cy - ty))
+                if dist < best_dist:
+                    best_dist = dist
+                    best_tid = tid
+            if best_tid is not None and hasattr(tracker, "record_face"):
+                stable_face = tracker.record_face(best_tid, face)
+
+        items.append({
+            "id": len(items) + 1,
+            "face": int(stable_face),
+            "confidence": conf,
+            "status": "VALIDATED",
+            "norm_box": {
+                "x": round(dx / float(w), 4),
+                "y": round(dy / float(h), 4),
+                "w": round(dw / float(w), 4),
+                "h": round(dh / float(h), 4),
+                "face": int(stable_face),
+            },
+        })
 
     return items
 
 
 # --- Cup Shake Physics & Trajectory Estimator ---
 def simulate_cup_shake_outcome(frames, initial_faces=None):
-    """Estimates post-shake face probabilities from tracked cup motion frames."""
     if not frames:
         seed_val = sum(initial_faces) if initial_faces else 7
     else:
@@ -360,8 +333,8 @@ page = st.radio(
 if page == "Live Camera":
     st.header("Live Multi-Dice Tracking")
     st.caption(
-        "Boxes stay yellow (#1 Est: X) until OpenCV verifies the inner circular pips, "
-        "then lock green (#1 Face: X LOCKED) and display the common face outcome below."
+        "Boxes stay yellow while stabilizing, then turn green (#1 Face: X LOCKED) "
+        "once multi-mask OpenCV consensus confirms the top face."
     )
 
     server_detections = st.session_state.get("live_server_detections", [])
@@ -382,7 +355,9 @@ if page == "Live Camera":
                 bgr = decode_b64_bgr(cam_event["b64"])
                 if bgr is not None:
                     items = recognize_dice_from_bgr(
-                        bgr, client_boxes=cam_event.get("boxes")
+                        bgr,
+                        client_boxes=cam_event.get("boxes"),
+                        use_tracker=True,
                     )
                     st.session_state["live_items"] = items
                     st.session_state["live_scan_attempted"] = True
