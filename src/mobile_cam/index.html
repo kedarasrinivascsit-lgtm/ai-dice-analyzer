@@ -144,7 +144,7 @@
     let fps = 0;
     let lastFrameTime = performance.now();
 
-    // Zoom state (hybrid hardware + digital center-crop)
+    // Zoom state
     let zoomLevel = 1.0;
     let hwZoomSupported = false;
     let hwZoomMin = 1.0;
@@ -152,11 +152,10 @@
     let pinchStartDist = null;
     let pinchStartZoom = 1.0;
 
-    // Dice live tracker state
-    let prevBoxes = [];
-    let stableCount = 0;
-    let autoSentLock = false;
-    let serverLabels = [];
+    // Per-die temporal tracker state
+    let trackedDice = [];
+    let nextDieId = 1;
+    let serverDetections = []; // [{x, y, w, h, face}] normalized 0..1
 
     // Cup live tracker state
     let cupStage = "IDLE";
@@ -173,7 +172,6 @@
       zoomSlider.value = zoomLevel.toFixed(1);
       btnZoomReset.textContent = `${zoomLevel.toFixed(1)}x`;
 
-      // Apply native lens zoom if supported by the mobile camera track
       if (videoTrack && hwZoomSupported) {
         const clampedHw = Math.min(hwZoomMax, Math.max(hwZoomMin, zoomLevel));
         try {
@@ -189,7 +187,6 @@
     btnZoomReset.onclick = () => setZoom(1.0);
     zoomSlider.oninput = (e) => setZoom(parseFloat(e.target.value));
 
-    // Two-finger pinch-to-zoom on the live viewfinder
     camWrap.addEventListener("touchstart", (e) => {
       if (e.touches.length === 2) {
         pinchStartDist = Math.hypot(
@@ -215,8 +212,6 @@
     }, { passive: true });
 
     function getDigitalCropFactor() {
-      // If hardware zoom already covers the requested zoom, digital crop stays 1.0;
-      // otherwise apply remaining magnification via center crop.
       if (hwZoomSupported && hwZoomMax > 1.0) {
         const appliedHw = Math.min(hwZoomMax, Math.max(hwZoomMin, zoomLevel));
         return Math.max(1.0, zoomLevel / Math.max(appliedHw, 1.0));
@@ -273,7 +268,7 @@
       }
     }
 
-    function captureSnapshotBase64(targetWidth = 480, quality = 0.82) {
+    function captureSnapshotBase64(targetWidth = 480, quality = 0.85) {
       const snap = document.createElement("canvas");
       const scale = targetWidth / canvas.width;
       snap.width = targetWidth;
@@ -293,14 +288,14 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "dice_frame",
-            b64: captureSnapshotBase64(480, 0.85)
+            b64: captureSnapshotBase64(480, 0.88)
           });
-          statusBar.textContent = "Sent zoomed frame to OpenCV face recognizer...";
+          statusBar.textContent = "Verifying locked dice with OpenCV...";
         };
         document.getElementById("btnResetDice").onclick = () => {
-          stableCount = 0;
-          autoSentLock = false;
-          serverLabels = [];
+          trackedDice = [];
+          nextDieId = 1;
+          serverDetections = [];
           statusBar.textContent = "Tracking lock reset.";
         };
         document.getElementById("btnFlipCam").onclick = () => {
@@ -321,7 +316,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_initial_dice",
-            b64: captureSnapshotBase64(480, 0.85)
+            b64: captureSnapshotBase64(480, 0.88)
           });
           statusBar.textContent = "Scanned starting dice before covering with cup.";
         };
@@ -364,7 +359,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_verify_lift",
-            b64: captureSnapshotBase64(480, 0.85)
+            b64: captureSnapshotBase64(480, 0.88)
           });
           statusBar.textContent = "Captured final lifted dice for verification.";
         };
@@ -376,33 +371,57 @@
       setFrameHeight();
     }
 
-    function detectBrightDiceRegions(w, h) {
+    // ---- Accurate Die Candidate Detector (Rejects Plain White Squares & Glare) ----
+    function detectVerifiedDiceCandidates(w, h) {
       drawZoomedVideo(offCtx, w, h);
       const data = offCtx.getImageData(0, 0, w, h).data;
-      const cell = 16;
+
+      // 1. Compute adaptive scene luminance threshold
+      let lumSum = 0, lumSqSum = 0, samples = 0;
+      for (let y = 0; y < h; y += 8) {
+        for (let x = 0; x < w; x += 8) {
+          const i = (y * w + x) * 4;
+          const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          lumSum += l;
+          lumSqSum += l * l;
+          samples++;
+        }
+      }
+      const meanLum = lumSum / Math.max(samples, 1);
+      const stdLum = Math.sqrt(Math.max(0, lumSqSum / Math.max(samples, 1) - meanLum * meanLum));
+      const adaptiveThresh = Math.min(225, Math.max(155, meanLum + 0.85 * stdLum));
+
+      // 2. Find low-saturation bright cells on an 8px grid
+      const cell = 8;
       const cols = Math.floor(w / cell);
       const rows = Math.floor(h / cell);
       const active = [];
 
       for (let r = 1; r < rows - 1; r++) {
         for (let c = 1; c < cols - 1; c++) {
-          const px = (r * cell + 8) * w + (c * cell + 8);
+          const px = (r * cell + 4) * w + (c * cell + 4);
           const idx = px * 4;
-          const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-          if (lum > 185) {
+          const R = data[idx], G = data[idx + 1], B = data[idx + 2];
+          const maxC = Math.max(R, G, B);
+          const minC = Math.min(R, G, B);
+          const lum = 0.299 * R + 0.587 * G + 0.114 * B;
+          if (lum > adaptiveThresh && (maxC - minC) < 68) {
             active.push({ c, r });
           }
         }
       }
 
+      // 3. Connected-component clustering
       const visited = new Set();
-      const boxes = [];
+      const candidates = [];
+
       for (const pt of active) {
         const key = `${pt.c},${pt.r}`;
         if (visited.has(key)) continue;
         const queue = [pt];
         visited.add(key);
         let minC = pt.c, maxC = pt.c, minR = pt.r, maxR = pt.r, count = 0;
+
         while (queue.length) {
           const cur = queue.shift();
           count++;
@@ -416,19 +435,137 @@
             }
           }
         }
-        const bw = (maxC - minC + 1) * cell;
-        const bh = (maxR - minR + 1) * cell;
+
+        const gridW = maxC - minC + 1;
+        const gridH = maxR - minR + 1;
+        const bw = gridW * cell;
+        const bh = gridH * cell;
         const aspect = bw / Math.max(bh, 1);
-        if (count >= 2 && count <= 36 && aspect >= 0.55 && aspect <= 1.8) {
-          boxes.push({
-            x: Math.max(0, minC * cell - 6),
-            y: Math.max(0, minR * cell - 6),
-            w: Math.min(w, bw + 12),
-            h: Math.min(h, bh + 12)
-          });
+        const fillRatio = count / Math.max(gridW * gridH, 1);
+
+        // Reject non-square shapes, tiny noise, or huge white surfaces
+        if (bw < 18 || bh < 18 || bw > w * 0.42 || bh > h * 0.42) continue;
+        if (aspect < 0.68 || aspect > 1.48 || fillRatio < 0.55) continue;
+
+        const bx = Math.max(0, minC * cell - 4);
+        const by = Math.max(0, minR * cell - 4);
+        const fbw = Math.min(w - bx, bw + 8);
+        const fbh = Math.min(h - by, bh + 8);
+
+        // 4. Verify internal dark pips (rejects blank white squares/paper/glare)
+        const inX1 = Math.floor(bx + fbw * 0.16);
+        const inY1 = Math.floor(by + fbh * 0.16);
+        const inX2 = Math.floor(bx + fbw * 0.84);
+        const inY2 = Math.floor(by + fbh * 0.84);
+
+        let maxFaceLum = 0;
+        const innerLums = [];
+        for (let y = inY1; y < inY2; y += 2) {
+          for (let x = inX1; x < inX2; x += 2) {
+            const i = (y * w + x) * 4;
+            const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            innerLums.push(l);
+            if (l > maxFaceLum) maxFaceLum = l;
+          }
+        }
+        if (innerLums.length < 12) continue;
+
+        let pipPixels = 0;
+        const pipCutoff = maxFaceLum - 48;
+        for (let k = 0; k < innerLums.length; k++) {
+          if (innerLums[k] < pipCutoff) pipPixels++;
+        }
+        const pipRatio = pipPixels / innerLums.length;
+        if (pipPixels < 2 || pipRatio < 0.015 || pipRatio > 0.46) continue;
+
+        // 5. Verify darker surrounding border (rejects bright glare on white tables)
+        let borderLumSum = 0, borderCount = 0;
+        const pad = 4;
+        for (let x = Math.max(0, bx - pad); x < Math.min(w, bx + fbw + pad); x += 4) {
+          for (const y of [Math.max(0, by - pad), Math.min(h - 1, by + fbh + pad)]) {
+            const i = (y * w + x) * 4;
+            borderLumSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            borderCount++;
+          }
+        }
+        const avgBorderLum = borderLumSum / Math.max(borderCount, 1);
+        if (avgBorderLum > maxFaceLum - 22) continue;
+
+        candidates.push({ x: bx, y: by, w: fbw, h: fbh });
+      }
+
+      return candidates.slice(0, 6);
+    }
+
+    // ---- Per-Die Temporal Smoothing & Locking ----
+    function updateTrackedDice(candidates) {
+      const usedCandidates = new Set();
+
+      // Match existing tracks to nearest candidate
+      for (const track of trackedDice) {
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        const tCx = track.x + track.w / 2;
+        const tCy = track.y + track.h / 2;
+        const maxMatchDist = Math.max(22, track.w * 0.65);
+
+        candidates.forEach((cand, idx) => {
+          if (usedCandidates.has(idx)) return;
+          const cCx = cand.x + cand.w / 2;
+          const cCy = cand.y + cand.h / 2;
+          const dist = Math.hypot(cCx - tCx, cCy - tCy);
+          if (dist < maxMatchDist && dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        });
+
+        if (bestIdx !== -1) {
+          usedCandidates.add(bestIdx);
+          const cand = candidates[bestIdx];
+          const shift = Math.hypot(cand.x - track.x, cand.y - track.y);
+
+          // Strong damping when stationary so bounding box stays rock-solid
+          const alpha = shift < 2.5 ? 0.12 : 0.42;
+          track.x = track.x * (1 - alpha) + cand.x * alpha;
+          track.y = track.y * (1 - alpha) + cand.y * alpha;
+          track.w = track.w * (1 - alpha) + cand.w * alpha;
+          track.h = track.h * (1 - alpha) + cand.h * alpha;
+          track.hits++;
+          track.misses = 0;
+
+          if (shift < 2.2) {
+            track.stableFrames++;
+          } else if (shift > 5.5) {
+            track.stableFrames = 0;
+            track.sentToServer = false;
+            track.face = null;
+          }
+        } else {
+          track.misses++;
         }
       }
-      return boxes;
+
+      // Remove tracks lost for > 10 frames
+      trackedDice = trackedDice.filter(t => t.misses <= 10);
+
+      // Spawn new tracks for unmatched candidates
+      candidates.forEach((cand, idx) => {
+        if (!usedCandidates.has(idx)) {
+          trackedDice.push({
+            id: nextDieId++,
+            x: cand.x,
+            y: cand.y,
+            w: cand.w,
+            h: cand.h,
+            hits: 1,
+            misses: 0,
+            stableFrames: 0,
+            sentToServer: false,
+            face: null
+          });
+        }
+      });
     }
 
     function trackCupBlob(w, h) {
@@ -467,52 +604,63 @@
         const sx = canvas.width / ow, sy = canvas.height / oh;
 
         if (appMode === "dice") {
-          const boxes = detectBrightDiceRegions(ow, oh);
-          if (boxes.length > 0 && boxes.length === prevBoxes.length) {
-            let maxShift = 0;
-            for (let i = 0; i < boxes.length; i++) {
-              maxShift = Math.max(maxShift, Math.hypot(boxes[i].x - prevBoxes[i].x, boxes[i].y - prevBoxes[i].y));
-            }
-            if (maxShift < 4.5) {
-              stableCount++;
-            } else {
-              stableCount = 0;
-              autoSentLock = false;
-            }
-          } else {
-            stableCount = 0;
-            if (boxes.length === 0) autoSentLock = false;
-          }
-          prevBoxes = boxes;
+          const candidates = detectVerifiedDiceCandidates(ow, oh);
+          updateTrackedDice(candidates);
 
-          if (stableCount === 15 && !autoSentLock && boxes.length > 0) {
-            autoSentLock = true;
+          // Only show persistent confirmed dice (hits >= 6)
+          const activeDice = trackedDice.filter(t => t.hits >= 6);
+
+          // Trigger OpenCV recognition once all visible dice stabilize
+          const readyToRecognize = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 14);
+          const anyUnsent = activeDice.some(t => !t.sentToServer);
+          if (readyToRecognize && anyUnsent) {
+            activeDice.forEach(t => { t.sentToServer = true; });
             setComponentValue({
               event_id: Date.now() + "-" + Math.random(),
               action: "dice_frame",
-              b64: captureSnapshotBase64(480, 0.85)
+              b64: captureSnapshotBase64(480, 0.88)
             });
           }
 
-          boxes.forEach((b, idx) => {
-            const locked = stableCount >= 15;
+          // Match server-verified OpenCV boxes to tracked dice
+          if (serverDetections.length > 0) {
+            for (const track of activeDice) {
+              const nx = (track.x + track.w / 2) / ow;
+              const ny = (track.y + track.h / 2) / oh;
+              let bestSrv = null, bestD = 0.12;
+              for (const sd of serverDetections) {
+                const d = Math.hypot((sd.x + sd.w / 2) - nx, (sd.y + sd.h / 2) - ny);
+                if (d < bestD) {
+                  bestD = d;
+                  bestSrv = sd;
+                }
+              }
+              if (bestSrv) track.face = bestSrv.face;
+            }
+          }
+
+          activeDice.forEach((t, idx) => {
+            const locked = t.stableFrames >= 14;
             ctx.strokeStyle = locked ? "#00ff66" : "#ffcc00";
             ctx.lineWidth = 3;
-            ctx.strokeRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
+            ctx.strokeRect(t.x * sx, t.y * sy, t.w * sx, t.h * sy);
+
             ctx.fillStyle = locked ? "#00ff66" : "#ffcc00";
             ctx.font = "bold 15px sans-serif";
-            const srv = serverLabels[idx];
-            const tag = srv ? `#${idx + 1} Face:${srv} LOCKED` : (locked ? `#${idx + 1} LOCKED` : `#${idx + 1} Stabilizing`);
-            ctx.fillText(tag, b.x * sx, Math.max(20, b.y * sy - 6));
+            const tag = t.face !== null
+              ? `#${idx + 1} Face:${t.face} LOCKED`
+              : (locked ? `#${idx + 1} LOCKED` : `#${idx + 1} Stabilizing`);
+            ctx.fillText(tag, t.x * sx, Math.max(20, t.y * sy - 6));
           });
 
-          ctx.fillStyle = "rgba(0,0,0,0.55)";
-          ctx.fillRect(8, 8, 275, 52);
+          ctx.fillStyle = "rgba(0,0,0,0.58)";
+          ctx.fillRect(8, 8, 285, 52);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
-          ctx.fillText(`Live Dice: ${boxes.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
+          ctx.fillText(`Verified Dice: ${activeDice.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
           ctx.fillStyle = "#00ff66";
-          ctx.fillText(`Stream: ${fps.toFixed(1)} FPS | ${stableCount >= 15 ? "LOCKED" : "SCANNING"}`, 16, 48);
+          const lockedCount = activeDice.filter(t => t.stableFrames >= 14).length;
+          ctx.fillText(`Stream: ${fps.toFixed(1)} FPS | Locked: ${lockedCount}/${activeDice.length}`, 16, 48);
 
         } else {
           const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
@@ -563,7 +711,7 @@
             ctx.stroke();
           }
 
-          ctx.fillStyle = "rgba(0,0,0,0.55)";
+          ctx.fillStyle = "rgba(0,0,0,0.58)";
           ctx.fillRect(8, 8, 295, 52);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
@@ -581,8 +729,8 @@
       const nextMode = args.mode || "dice";
       cupDiameterCm = args.cup_diameter_cm || 8.5;
       focalLengthPx = args.focal_length_px || 500.0;
-      if (Array.isArray(args.server_labels)) {
-        serverLabels = args.server_labels;
+      if (Array.isArray(args.server_detections)) {
+        serverDetections = args.server_detections;
       }
       if (nextMode !== appMode) {
         appMode = nextMode;
