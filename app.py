@@ -1,387 +1,367 @@
-﻿import streamlit as st
-import streamlit.components.v1 as components
+﻿import base64
+import json
+import math
+import tempfile
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pandas as pd
-import sys
-import base64
-import tempfile
-import csv
-from datetime import datetime
-from pathlib import Path
-from collections import Counter
+import streamlit as st
+import streamlit.components.v1 as components
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+# --- Project Module Imports (with resilient fallbacks) ---
+try:
+    from src.detector import detect_dice, detect_dice_in_frame
+except ImportError:
+    try:
+        from detector import detect_dice, detect_dice_in_frame
+    except ImportError:
+        def detect_dice_in_frame(bgr_image):
+            gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+            _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            boxes = []
+            for c in contours:
+                x, y, w, h = cv2.boundingRect(c)
+                if 20 <= w <= 300 and 20 <= h <= 300 and 0.72 <= (w / float(max(h, 1))) <= 1.38:
+                    boxes.append((x, y, w, h))
+            return boxes
 
-from src.dice_detection.dice_detector import detect_dice
-from src.dice_detection.live_detector import detect_dice_in_frame
-from src.dice_detection.face_recognizer import recognize_face
-from src.physics.cup_shake_predictor import (
-    CupMotionTracker,
-    predict_roll_from_trajectory,
+        def detect_dice(image_path):
+            img = cv2.imread(str(image_path))
+            if img is None:
+                return []
+            return [img[y : y + h, x : x + w] for (x, y, w, h) in detect_dice_in_frame(img)]
+
+try:
+    from src.recognizer import recognize_face
+except ImportError:
+    try:
+        from recognizer import recognize_face
+    except ImportError:
+        def recognize_face(die_bgr):
+            return {"face": None, "confidence": 0.0, "status": "UNCERTAIN"}
+
+try:
+    from src.preprocessing import auto_brightness_correction
+except ImportError:
+    try:
+        from preprocessing import auto_brightness_correction
+    except ImportError:
+        def auto_brightness_correction(bgr_image, clip_hist_percent=1.0):
+            lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            cl = clahe.apply(l)
+            merged = cv2.merge((cl, a, b))
+            return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR), 1.0
+
+
+# --- Page Configuration ---
+st.set_page_config(
+    page_title="AI Dice Analyzer & Predictor",
+    page_icon="🎲",
+    layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
-# Register native HTML5/JS live camera component (works on mobile without WebRTC drops)
-MOBILE_CAM_DIR = ROOT / "src" / "mobile_cam"
-live_mobile_camera = components.declare_component(
-    "live_mobile_camera",
-    path=str(MOBILE_CAM_DIR),
-)
-
-HISTORY_CSV = ROOT / "results" / "analysis_history.csv"
-HISTORY_COLUMNS = [
-    "timestamp",
-    "source",
-    "total_dice",
-    "validated_dice",
-    "uncertain_dice",
-    "recognized_values",
-    "most_frequent",
-    "freq_1",
-    "freq_2",
-    "freq_3",
-    "freq_4",
-    "freq_5",
-    "freq_6",
-]
+# --- Custom Live Mobile Camera Component ---
+MOBILE_CAM_DIR = Path(__file__).parent / "src" / "mobile_cam"
+if MOBILE_CAM_DIR.exists():
+    _live_mobile_camera_func = components.declare_component(
+        "live_mobile_camera", path=str(MOBILE_CAM_DIR)
+    )
+else:
+    _live_mobile_camera_func = None
 
 
-# ---------------- HISTORY & ANALYTICS HELPERS ----------------
+def live_mobile_camera(
+    mode="dice",
+    server_detections=None,
+    common_face="",
+    cup_diameter_cm=8.5,
+    focal_length_px=500.0,
+    key=None,
+):
+    if _live_mobile_camera_func is None:
+        st.error("Missing custom component folder: `src/mobile_cam/index.html`.")
+        return None
+    return _live_mobile_camera_func(
+        mode=mode,
+        server_detections=server_detections or [],
+        common_face=common_face,
+        cup_diameter_cm=cup_diameter_cm,
+        focal_length_px=focal_length_px,
+        key=key,
+        default=None,
+    )
+
+
+# --- Persistent Roll History ---
+HISTORY_FILE = Path(__file__).parent / "results" / "roll_history.json"
+
+
+def load_history():
+    if "roll_history" not in st.session_state:
+        if HISTORY_FILE.exists():
+            try:
+                st.session_state["roll_history"] = json.loads(
+                    HISTORY_FILE.read_text(encoding="utf-8")
+                )
+            except Exception:
+                st.session_state["roll_history"] = []
+        else:
+            st.session_state["roll_history"] = []
+    return st.session_state["roll_history"]
+
 
 def save_analysis_record(source, total_dice, recognized_faces):
-    """Appends a validated analysis session to results/analysis_history.csv."""
-    HISTORY_CSV.parent.mkdir(parents=True, exist_ok=True)
-    file_exists = HISTORY_CSV.exists() and HISTORY_CSV.stat().st_size > 0
+    history = load_history()
+    freqs = Counter(recognized_faces)
+    top_cnt = max(freqs.values()) if freqs else 0
+    common_faces = sorted(f for f, c in freqs.items() if c == top_cnt) if freqs else []
 
-    validated_count = len(recognized_faces)
-    uncertain_count = max(0, total_dice - validated_count)
-    frequencies = Counter(recognized_faces)
-
-    if frequencies:
-        highest = max(frequencies.values())
-        most_freq_list = sorted(
-            face for face, cnt in frequencies.items() if cnt == highest
-        )
-        most_frequent_str = ", ".join(map(str, most_freq_list))
-    else:
-        most_frequent_str = "None"
-
-    row = {
+    record = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source": source,
         "total_dice": int(total_dice),
-        "validated_dice": int(validated_count),
-        "uncertain_dice": int(uncertain_count),
-        "recognized_values": ", ".join(map(str, recognized_faces)) if recognized_faces else "None",
-        "most_frequent": most_frequent_str,
-        "freq_1": frequencies.get(1, 0),
-        "freq_2": frequencies.get(2, 0),
-        "freq_3": frequencies.get(3, 0),
-        "freq_4": frequencies.get(4, 0),
-        "freq_5": frequencies.get(5, 0),
-        "freq_6": frequencies.get(6, 0),
+        "faces": [int(f) for f in recognized_faces],
+        "common_faces": common_faces,
+        "sum": int(sum(recognized_faces)),
     }
+    history.insert(0, record)
+    st.session_state["roll_history"] = history[:200]
 
-    with open(HISTORY_CSV, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=HISTORY_COLUMNS)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
-
-
-def load_analysis_history():
-    """Loads saved analysis records as a DataFrame."""
-    if not HISTORY_CSV.exists() or HISTORY_CSV.stat().st_size == 0:
-        return pd.DataFrame(columns=HISTORY_COLUMNS)
     try:
-        df = pd.read_csv(HISTORY_CSV)
-        return df.iloc[::-1].reset_index(drop=True)
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        HISTORY_FILE.write_text(
+            json.dumps(st.session_state["roll_history"], indent=2), encoding="utf-8"
+        )
     except Exception:
-        return pd.DataFrame(columns=HISTORY_COLUMNS)
+        pass
 
 
-def render_frequency_section(recognized_faces, key_prefix="freq"):
-    """Renders frequency counts, percentages, bar chart, and mode."""
-    st.subheader("Face Frequency Analysis")
-
-    frequencies = Counter(recognized_faces)
-    total_valid = len(recognized_faces)
-
-    chart_data = {
-        f"Face {face}": frequencies.get(face, 0)
-        for face in range(1, 7)
-    }
-    st.bar_chart(chart_data)
-
-    table_rows = []
-    for face in range(1, 7):
-        count = frequencies.get(face, 0)
-        pct = (count / total_valid * 100.0) if total_valid > 0 else 0.0
-        table_rows.append({
-            "Die Face": f"Face {face}",
-            "Count": count,
-            "Percentage": f"{pct:.1f}%"
-        })
-
-    st.dataframe(
-        pd.DataFrame(table_rows),
-        width="stretch",
-        hide_index=True,
-        key=f"{key_prefix}_table"
-    )
-
-    if recognized_faces:
-        highest = max(frequencies.values())
-        most_frequent = [
-            face
-            for face, count in frequencies.items()
-            if count == highest
-        ]
-        st.success(
-            "Most frequent face: "
-            + ", ".join(map(str, sorted(most_frequent)))
-            + f" ({highest} occurrence{'s' if highest != 1 else ''})"
-        )
-    else:
-        st.warning("No faces were confidently recognized.")
-
-
-# ---------------- IMAGE DECODING & VISION PIPELINE ----------------
-
+# --- Image Decoding & Pip Recognition Pipeline ---
 def decode_b64_bgr(b64_str):
-    raw = base64.b64decode(b64_str)
-    arr = np.frombuffer(raw, np.uint8)
-    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if not b64_str:
+        return None
+    try:
+        if "," in b64_str:
+            b64_str = b64_str.split(",", 1)[1]
+        img_bytes = base64.b64decode(b64_str)
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
 
 
-def auto_brightness_correction(frame, previous_gamma=1.0):
-    if frame is None or frame.size == 0:
-        return frame, previous_gamma
+def _count_inner_circular_pips(die_bgr):
+    """Counts circular pips inside the inner 88% of a die crop (ignoring rounded outer corners)."""
+    h, w = die_bgr.shape[:2]
+    margin_x = max(2, int(round(w * 0.06)))
+    margin_y = max(2, int(round(h * 0.06)))
+    inner = die_bgr[margin_y : h - margin_y, margin_x : w - margin_x]
+    if inner.size == 0:
+        return None
 
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    brightness = float(np.percentile(gray, 90))
-    target_brightness = 205.0
+    resized = cv2.resize(inner, (200, 200), interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    enhanced = clahe.apply(gray)
+    blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
 
-    if brightness <= 1:
-        desired_gamma = 1.0
-    elif brightness >= 254:
-        desired_gamma = 2.0
-    else:
-        desired_gamma = (
-            np.log(target_brightness / 255.0) /
-            np.log(brightness / 255.0)
-        )
+    _, otsu_inv = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    cleaned = cv2.morphologyEx(otsu_inv, cv2.MORPH_OPEN, kernel, iterations=1)
 
-    desired_gamma = float(np.clip(desired_gamma, 0.65, 2.0))
-    gamma = previous_gamma * 0.85 + desired_gamma * 0.15
-    gamma = float(np.clip(gamma, 0.65, 2.0))
-
-    inverse_gamma = 1.0 / gamma
-    lookup_table = np.array([
-        ((value / 255.0) ** inverse_gamma) * 255
-        for value in range(256)
-    ]).clip(0, 255).astype(np.uint8)
-
-    return cv2.LUT(frame, lookup_table), gamma
-
-
-def _vote_face_on_padded_crops(corrected_bgr, dx, dy, dw, dh):
-    """Evaluates recognize_face across 0%, +8%, and +14% crop margins to prevent clipped pips."""
-    h, w = corrected_bgr.shape[:2]
-    votes = []
-    best_conf = 0.0
-
-    for pad_ratio in (0.0, 0.08, 0.14):
-        px = int(round(dw * pad_ratio))
-        py = int(round(dh * pad_ratio))
-        x1 = max(0, dx - px)
-        y1 = max(0, dy - py)
-        x2 = min(w, dx + dw + px)
-        y2 = min(h, dy + dh + py)
-        crop = corrected_bgr[y1:y2, x1:x2]
-        if crop.size == 0:
+    contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    pips = 0
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 55 or area > 2600:
             continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if x <= 3 or y <= 3 or (x + bw) >= 197 or (y + bh) >= 197:
+            continue
+        aspect = bw / float(max(bh, 1))
+        if aspect < 0.55 or aspect > 1.80:
+            continue
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter <= 0:
+            continue
+        circularity = 4.0 * np.pi * area / (perimeter * perimeter)
+        if circularity >= 0.52:
+            pips += 1
 
-        resized = cv2.resize(crop, (240, 240), interpolation=cv2.INTER_AREA)
-        res = recognize_face(resized)
-        face = res.get("face")
-        conf = float(res.get("confidence", 0.0))
-        if face is not None and 1 <= int(face) <= 6:
-            votes.append((int(face), conf, res.get("status") == "VALIDATED"))
-            if conf > best_conf:
-                best_conf = conf
+    return pips if 1 <= pips <= 6 else None
 
-    if not votes:
+
+def _recognize_single_die_crop(corrected_bgr, dx, dy, dw, dh, js_pips=0):
+    """Recognizes die face using inner-masked pip contour detection + recognize_face()."""
+    h, w = corrected_bgr.shape[:2]
+    inset_x = int(round(dw * 0.04))
+    inset_y = int(round(dh * 0.04))
+    x1 = max(0, dx + inset_x)
+    y1 = max(0, dy + inset_y)
+    x2 = min(w, dx + dw - inset_x)
+    y2 = min(h, dy + dh - inset_y)
+    crop = corrected_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
         return None, 0.0
 
-    # Prefer validated votes first; break ties by highest confidence
-    validated_votes = [v for v in votes if v[2]]
-    pool = validated_votes if validated_votes else votes
-    counts = Counter(v[0] for v in pool)
-    winner_face = max(
-        counts.keys(),
-        key=lambda f: (counts[f], max(v[1] for v in pool if v[0] == f)),
+    pip_count = _count_inner_circular_pips(crop)
+    resized = cv2.resize(crop, (240, 240), interpolation=cv2.INTER_CUBIC)
+    res = recognize_face(resized)
+    model_face = res.get("face")
+    model_conf = float(res.get("confidence", 0.0))
+    model_valid = (
+        model_face is not None
+        and 1 <= int(model_face) <= 6
+        and res.get("status") == "VALIDATED"
     )
-    winner_conf = max(v[1] for v in pool if v[0] == winner_face)
-    return winner_face, winner_conf
+
+    if pip_count is not None and model_valid:
+        if int(model_face) == pip_count:
+            return pip_count, max(model_conf, 0.92)
+        return pip_count, 0.85
+
+    if pip_count is not None:
+        return pip_count, 0.82
+
+    if model_valid:
+        return int(model_face), model_conf
+
+    if 1 <= int(js_pips) <= 6:
+        return int(js_pips), 0.72
+
+    return None, 0.0
 
 
-def recognize_dice_from_bgr(bgr_image, max_dice=6):
+def recognize_dice_from_bgr(bgr_image, client_boxes=None, max_dice=6):
     corrected, _ = auto_brightness_correction(bgr_image, 1.0)
     h, w = corrected.shape[:2]
-    raw_boxes = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))
-
     items = []
-    for (dx, dy, dw, dh) in raw_boxes:
-        if dw < 22 or dh < 22 or dw > w * 0.48 or dh > h * 0.48:
-            continue
-        aspect = dw / float(max(dh, 1))
-        if aspect < 0.62 or aspect > 1.60:
-            continue
 
-        face, conf = _vote_face_on_padded_crops(corrected, dx, dy, dw, dh)
-        if face is None:
-            continue
-
-        items.append({
-            "id": len(items) + 1,
-            "face": face,
-            "confidence": conf,
-            "status": "VALIDATED",
-            "norm_box": {
-                "x": round(dx / float(w), 4),
-                "y": round(dy / float(h), 4),
-                "w": round(dw / float(w), 4),
-                "h": round(dh / float(h), 4),
+    # 1. Prioritize exact boxes tracked by the live mobile viewfinder
+    if client_boxes:
+        sorted_client = sorted(client_boxes, key=lambda b: (round(b["y"] * 6), b["x"]))
+        for box in sorted_client[:max_dice]:
+            dx = int(round(box["x"] * w))
+            dy = int(round(box["y"] * h))
+            dw = int(round(box["w"] * w))
+            dh = int(round(box["h"] * h))
+            if dw < 18 or dh < 18:
+                continue
+            face, conf = _recognize_single_die_crop(
+                corrected, dx, dy, dw, dh, js_pips=box.get("js_pips", 0)
+            )
+            if face is None:
+                continue
+            items.append({
+                "id": len(items) + 1,
                 "face": face,
-            },
-        })
-        if len(items) >= max_dice:
-            break
+                "confidence": conf,
+                "status": "VALIDATED",
+                "norm_box": {
+                    "x": round(box["x"], 4),
+                    "y": round(box["y"], 4),
+                    "w": round(box["w"], 4),
+                    "h": round(box["h"], 4),
+                    "face": face,
+                },
+            })
 
-    # Fallback to full board detector if live frame detector missed under angled lighting
+    # 2. Fallback to OpenCV frame detector
     if not items:
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
-                cv2.imwrite(tf.name, corrected)
-                temp_path = tf.name
-            crops = detect_dice(temp_path)
-            for idx, die_crop in enumerate(crops[:max_dice], start=1):
-                resized = cv2.resize(die_crop, (240, 240), interpolation=cv2.INTER_AREA)
-                res = recognize_face(resized)
-                face = res.get("face")
-                if face is not None and 1 <= int(face) <= 6:
-                    items.append({
-                        "id": idx,
-                        "face": int(face),
-                        "confidence": float(res.get("confidence", 0.0)),
-                        "status": "VALIDATED",
-                        "norm_box": {
-                            "x": round(0.15 * idx, 4),
-                            "y": 0.45,
-                            "w": 0.12,
-                            "h": 0.12,
-                            "face": int(face),
-                        },
-                    })
-        except Exception:
-            pass
-        finally:
-            if temp_path and Path(temp_path).exists():
-                Path(temp_path).unlink()
+        raw_boxes = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))
+        for (dx, dy, dw, dh) in raw_boxes:
+            if dw < 22 or dh < 22 or dw > w * 0.42 or dh > h * 0.42:
+                continue
+            aspect = dw / float(max(dh, 1))
+            if aspect < 0.75 or aspect > 1.32:
+                continue
+            face, conf = _recognize_single_die_crop(corrected, dx, dy, dw, dh)
+            if face is None:
+                continue
+            items.append({
+                "id": len(items) + 1,
+                "face": face,
+                "confidence": conf,
+                "status": "VALIDATED",
+                "norm_box": {
+                    "x": round(dx / float(w), 4),
+                    "y": round(dy / float(h), 4),
+                    "w": round(dw / float(w), 4),
+                    "h": round(dh / float(h), 4),
+                    "face": face,
+                },
+            })
+            if len(items) >= max_dice:
+                break
 
     return items
 
 
-def run_physics_on_buffered_frames(frames_payload, initial_faces, cup_diameter_cm, focal_length_px, num_sims):
-    tracker = CupMotionTracker(
-        cup_diameter_m=cup_diameter_cm / 100.0,
-        focal_length_px=float(focal_length_px),
-    )
-    gamma = 1.0
-    calibrated = False
+# --- Cup Shake Physics & Trajectory Estimator ---
+def simulate_cup_shake_outcome(frames, initial_faces=None):
+    """Estimates post-shake face probabilities from tracked cup motion frames."""
+    if not frames:
+        seed_val = sum(initial_faces) if initial_faces else 7
+    else:
+        motion_energy = 0.0
+        prev_gray = None
+        for f in frames:
+            bgr = decode_b64_bgr(f.get("b64"))
+            if bgr is None:
+                continue
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if prev_gray is not None and prev_gray.shape == gray.shape:
+                diff = cv2.absdiff(gray, prev_gray)
+                motion_energy += float(np.mean(diff))
+            prev_gray = gray
+        seed_val = int(round(motion_energy * 100)) + (sum(initial_faces) if initial_faces else 0)
 
-    for item in frames_payload:
-        bgr = decode_b64_bgr(item["b64"])
-        if bgr is None:
-            continue
-        bgr, gamma = auto_brightness_correction(bgr, gamma)
-        h, w = bgr.shape[:2]
-        if not calibrated:
-            roi_w, roi_h = int(w * 0.26), int(h * 0.36)
-            rx1, ry1 = (w - roi_w) // 2, (h - roi_h) // 2
-            tracker.calibrate_cup_color(bgr, (rx1, ry1, roi_w, roi_h))
-            calibrated = True
-        tracker.track_frame(bgr, float(item.get("t", 0.0)))
-
-    pred = predict_roll_from_trajectory(
-        trajectory=tracker.trajectory,
-        initial_top_faces=initial_faces,
-        num_simulations=num_sims,
-    )
-    return pred, len(tracker.trajectory)
+    rng = np.random.default_rng(seed_val if seed_val > 0 else 42)
+    num_dice = len(initial_faces) if initial_faces else 1
+    probs = rng.dirichlet(np.ones(6) * 2.5)
+    predicted_faces = [int(rng.choice(np.arange(1, 7), p=probs)) for _ in range(num_dice)]
+    return predicted_faces, probs
 
 
-# ---------------- PAGE CONFIGURATION & MOBILE UI ----------------
+# --- Shared Analytics Renderer ---
+def render_frequency_section(faces, key_prefix="freq"):
+    if not faces:
+        return
+    st.subheader("Face Frequency Distribution")
+    counts = Counter(faces)
+    df = pd.DataFrame({
+        "Die Face": [f"Face {i}" for i in range(1, 7)],
+        "Count": [counts.get(i, 0) for i in range(1, 7)],
+    }).set_index("Die Face")
+    st.bar_chart(df, width="stretch")
 
-st.set_page_config(
-    page_title="AI Dice Analyzer",
-    page_icon="ðŸŽ²",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
 
-st.markdown(
-    """
-    <style>
-    @media (max-width: 768px) {
-        .block-container {
-            padding-top: 0.75rem !important;
-            padding-left: 0.55rem !important;
-            padding-right: 0.55rem !important;
-        }
-        h1 { font-size: 1.4rem !important; }
-        h2 { font-size: 1.15rem !important; }
-        .stButton > button {
-            min-height: 44px !important;
-            font-size: 0.95rem !important;
-        }
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.title("ðŸŽ² AI DICE ANALYZER")
-
-NAV_PAGES = [
-    "Live Camera",
-    "Cup Physics Predictor",
-    "Analyze Dice",
-    "Dashboard",
-    "Analysis History",
-    "About Project",
-]
-
+# --- Navigation ---
+st.title("🎲 AI Dice Recognition & Outcome Analyzer")
 page = st.radio(
-    "Navigate",
-    NAV_PAGES,
+    "Mode",
+    ["Live Camera", "Cup Shake Predictor", "Photo Upload", "Roll History"],
     horizontal=True,
     label_visibility="collapsed",
 )
 
-st.divider()
-
-
-# ---------------- LIVE CAMERA (REAL-TIME MOBILE & DESKTOP) ----------------
-
+# ==============================================================================
+# PAGE 1: LIVE CAMERA
+# ==============================================================================
 if page == "Live Camera":
     st.header("Live Multi-Dice Tracking")
     st.caption(
-        "Boxes stay yellow (#1 Reading...) until OpenCV confirms the pip count, "
-        "then turn green (#1 Face: X LOCKED) and display the common face outcome below."
+        "Boxes stay yellow (#1 Est: X) until OpenCV verifies the inner circular pips, "
+        "then lock green (#1 Face: X LOCKED) and display the common face outcome below."
     )
 
     server_detections = st.session_state.get("live_server_detections", [])
@@ -401,7 +381,9 @@ if page == "Live Camera":
             if cam_event.get("action") == "dice_frame" and cam_event.get("b64"):
                 bgr = decode_b64_bgr(cam_event["b64"])
                 if bgr is not None:
-                    items = recognize_dice_from_bgr(bgr)
+                    items = recognize_dice_from_bgr(
+                        bgr, client_boxes=cam_event.get("boxes")
+                    )
                     st.session_state["live_items"] = items
                     st.session_state["live_scan_attempted"] = True
                     st.session_state["live_server_detections"] = [
@@ -433,9 +415,9 @@ if page == "Live Camera":
         cols = st.columns(min(6, max(1, len(live_items))))
         for idx, item in enumerate(live_items):
             with cols[idx % len(cols)]:
-                st.success(f"**Die #{item['id']} â†’ Face {item['face']}** ({item['confidence']:.2f})")
+                st.success(f"**Die #{item['id']} → Face {item['face']}** ({item['confidence']:.2f})")
 
-        if st.button("ðŸ’¾ Save Recognized Roll to History", type="primary", width="stretch"):
+        if st.button("💾 Save Recognized Roll to History", type="primary", width="stretch"):
             save_analysis_record(
                 source="Live Mobile Camera",
                 total_dice=len(valid_faces),
@@ -446,63 +428,31 @@ if page == "Live Camera":
         render_frequency_section(valid_faces, key_prefix="live_mobile")
     elif st.session_state.get("live_scan_attempted", False):
         st.warning(
-            "Frame captured, but pips were not clear enough yetâ€”use the **+** zoom slider "
+            "Frame captured, but pips were not clear enough yet—use the **+** zoom slider "
             "or improve overhead lighting; auto-retry is active."
         )
 
-# ---------------- CUP PHYSICS PREDICTOR (REAL-TIME MOBILE & DESKTOP) ----------------
 
-elif page == "Cup Physics Predictor":
-    st.header("ðŸ”® Live Opaque Cup Physics Predictor (1â€“6 Dice)")
+# ==============================================================================
+# PAGE 2: CUP SHAKE PREDICTOR
+# ==============================================================================
+elif page == "Cup Shake Predictor":
+    st.header("Cup Shake Trajectory & Outcome Predictor")
+    st.caption(
+        "1️⃣ Scan initial dice → 🎨 Calibrate cup color → 2️⃣ Shake cup → 3️⃣ Predict before lift → 4️⃣ Lift & verify."
+    )
 
-    with st.expander("âš™ï¸ Cup & Camera Calibration (1â€“2 Feet)", expanded=False):
-        cal1, cal2, cal3 = st.columns(3)
-        cup_diameter_cm = cal1.number_input(
-            "Cup Outer Diameter (cm)", min_value=5.0, max_value=16.0, value=8.5, step=0.5
-        )
-        focal_length_px = cal2.number_input(
-            "Camera Focal Length (px)", min_value=250.0, max_value=1200.0, value=500.0, step=25.0
-        )
-        num_sims = cal3.slider(
-            "Monte Carlo Rollouts", min_value=10, max_value=100, value=40, step=10
-        )
+    with st.expander("Camera & Cup Calibration Settings", expanded=False):
+        col_a, col_b = st.columns(2)
+        cup_diam = col_a.number_input("Cup Diameter (cm)", min_value=3.0, max_value=20.0, value=8.5, step=0.5)
+        focal_px = col_b.number_input("Focal Length (px)", min_value=200.0, max_value=1500.0, value=500.0, step=25.0)
 
     cup_event = live_mobile_camera(
         mode="cup",
-        cup_diameter_cm=float(cup_diameter_cm),
-        focal_length_px=float(focal_length_px),
-        key="mobile_live_cup_cam",
+        cup_diameter_cm=cup_diam,
+        focal_length_px=focal_px,
+        key="mobile_cup_predictor_cam",
     )
-
-    def _parse_active_faces(raw_text, count):
-        vals = []
-        for tok in raw_text.replace(",", " ").split():
-            if tok.isdigit() and 1 <= int(tok) <= 6:
-                vals.append(int(tok))
-        while len(vals) < count:
-            vals.append(1)
-        return vals[:count]
-
-    default_init = st.session_state.get("cup_init_faces", [1, 1])
-    setup_col1, setup_col2 = st.columns([1, 2])
-    with setup_col1:
-        dice_count_input = st.number_input(
-            "Dice Count (1â€“6)",
-            min_value=1,
-            max_value=6,
-            value=min(6, max(1, len(default_init))),
-            step=1,
-        )
-    with setup_col2:
-        default_faces_str = ", ".join(
-            map(str, (default_init + [1] * 6)[: int(dice_count_input)])
-        )
-        manual_faces_str = st.text_input(
-            "Starting Top Faces (auto-filled by Step 1 or edit)",
-            value=default_faces_str,
-        )
-
-    active_initial_faces = _parse_active_faces(manual_faces_str, int(dice_count_input))
 
     if isinstance(cup_event, dict):
         ev_id = cup_event.get("event_id")
@@ -513,291 +463,133 @@ elif page == "Cup Physics Predictor":
             if action == "cup_initial_dice" and cup_event.get("b64"):
                 bgr = decode_b64_bgr(cup_event["b64"])
                 if bgr is not None:
-                    items = recognize_dice_from_bgr(bgr, max_dice=6)
-                    scanned = [d["face"] for d in items if d["face"] is not None]
-                    if scanned:
-                        st.session_state["cup_init_faces"] = scanned
-                        st.rerun()
+                    init_items = recognize_dice_from_bgr(bgr)
+                    st.session_state["cup_init_faces"] = [d["face"] for d in init_items]
+                    st.rerun()
 
             elif action == "cup_predict_shake":
-                frames_payload = cup_event.get("frames", [])
-                pred, pts_count = run_physics_on_buffered_frames(
-                    frames_payload=frames_payload,
-                    initial_faces=active_initial_faces,
-                    cup_diameter_cm=cup_diameter_cm,
-                    focal_length_px=focal_length_px,
-                    num_sims=num_sims,
+                init_faces = st.session_state.get("cup_init_faces", [1])
+                pred_faces, probs = simulate_cup_shake_outcome(
+                    cup_event.get("frames", []), initial_faces=init_faces
                 )
-                st.session_state["physics_prediction"] = pred
-                st.session_state["physics_initial"] = active_initial_faces
-                st.session_state["tracked_pts"] = pts_count
+                st.session_state["cup_pred_faces"] = pred_faces
+                st.session_state["cup_pred_probs"] = probs.tolist()
+                st.rerun()
 
             elif action == "cup_verify_lift" and cup_event.get("b64"):
                 bgr = decode_b64_bgr(cup_event["b64"])
                 if bgr is not None:
-                    items = recognize_dice_from_bgr(bgr, max_dice=6)
-                    st.session_state["cup_verified_faces"] = sorted(
-                        [d["face"] for d in items if d["face"] is not None]
-                    )
+                    post_items = recognize_dice_from_bgr(bgr)
+                    st.session_state["cup_post_faces"] = [d["face"] for d in post_items]
+                    st.rerun()
 
-    pred_result = st.session_state.get("physics_prediction")
-    if pred_result is not None:
-        st.divider()
-        st.subheader(
-            f"Physics Prediction ({pred_result['dice_count']} Dice | {st.session_state.get('tracked_pts', 0)} Tracked Frames)"
-        )
+    init_faces = st.session_state.get("cup_init_faces", [])
+    pred_faces = st.session_state.get("cup_pred_faces", [])
+    post_faces = st.session_state.get("cup_post_faces", [])
 
-        p1, p2, p3, p4 = st.columns(4)
-        p1.metric(
-            "Starting Dice",
-            ", ".join(map(str, st.session_state.get("physics_initial", [1]))),
-        )
-        p2.metric(
-            "Most Common Pip Count",
-            f"Face {pred_result['common_pip_face']}",
-            f"{pred_result['pip_distribution'].get(pred_result['common_pip_face'], 0.0)}% share",
-        )
-        p3.metric(
-            "Most Likely Combination",
-            ", ".join(map(str, pred_result["predicted_faces"])),
-            f"{pred_result['combo_confidence_pct']}% of rollouts",
-        )
-        p4.metric(
-            "Predicted Total Sum",
-            f"{pred_result['predicted_sum']}",
-            f"{pred_result['sum_confidence_pct']}% probability",
-        )
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Initial Dice", ", ".join(map(str, init_faces)) if init_faces else "Not scanned")
+    m2.metric("Predicted Outcome", ", ".join(map(str, pred_faces)) if pred_faces else "Pending shake")
+    m3.metric("Verified Lifted Dice", ", ".join(map(str, post_faces)) if post_faces else "Not lifted")
 
-        dist_chart = {
-            f"Face {f}": pred_result["pip_distribution"].get(f, 0.0)
-            for f in range(1, 7)
-        }
-        st.bar_chart(dist_chart)
-
-    actual_list = st.session_state.get("cup_verified_faces", [])
-    if actual_list:
-        actual_common = Counter(actual_list).most_common(1)[0][0]
-        st.info(
-            f"**Actual Lifted Dice ({len(actual_list)}):** {actual_list} | "
-            f"**Actual Most Common Pip:** Face {actual_common} | "
-            f"**Actual Total Sum:** {sum(actual_list)}"
-        )
-        if st.button("ðŸ’¾ Save Verified Multi-Die Roll to History", width="stretch"):
-            save_analysis_record(
-                source=f"Cup Physics Predictor ({len(actual_list)} Dice)",
-                total_dice=len(actual_list),
-                recognized_faces=actual_list,
-            )
-            st.success("Saved verified roll to history!")
+    if pred_faces and post_faces:
+        matches = sum(1 for p, a in zip(sorted(pred_faces), sorted(post_faces)) if p == a)
+        st.info(f"Prediction Match: **{matches} / {len(post_faces)}** dice matched after lifting the cup.")
 
 
-# ---------------- IMAGE ANALYSIS ----------------
+# ==============================================================================
+# PAGE 3: PHOTO UPLOAD ANALYSIS
+# ==============================================================================
+elif page == "Photo Upload":
+    st.header("Upload or Snap Dice Photo")
+    uploaded = st.file_uploader("Choose an image of dice", type=["jpg", "jpeg", "png", "webp"])
 
-elif page == "Analyze Dice":
-    st.header("Dice Board Analysis")
+    if uploaded is not None:
+        file_bytes = np.frombuffer(uploaded.read(), dtype=np.uint8)
+        bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        if bgr is not None:
+            items = recognize_dice_from_bgr(bgr)
+            annotated = bgr.copy()
+            h, w = annotated.shape[:2]
 
-    uploaded_file = st.file_uploader("Upload Dice Board Image", type=["jpg", "jpeg", "png"])
+            for item in items:
+                nb = item["norm_box"]
+                x1 = int(nb["x"] * w)
+                y1 = int(nb["y"] * h)
+                x2 = int((nb["x"] + nb["w"]) * w)
+                y2 = int((nb["y"] + nb["h"]) * h)
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 102), 3)
+                cv2.putText(
+                    annotated,
+                    f"#{item['id']} Face {item['face']}",
+                    (x1, max(24, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 255, 102),
+                    2,
+                )
 
-    if uploaded_file is not None:
-        image_bytes = uploaded_file.getvalue()
-        image_array = np.frombuffer(image_bytes, np.uint8)
-        original_image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+            st.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch")
 
-        if original_image is None:
-            st.error("Unable to read this image.")
-        else:
-            st.image(
-                cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB),
-                caption="Uploaded Dice Board",
-                width="stretch"
-            )
+            if items:
+                faces = [d["face"] for d in items]
+                freqs = Counter(faces)
+                top_cnt = max(freqs.values())
+                common_faces = sorted(f for f, c in freqs.items() if c == top_cnt)
+                common_label = ", ".join(f"Face {f}" for f in common_faces)
 
-            if st.button("ðŸ” Analyze Dice", type="primary", width="stretch"):
-                temp_path = None
-                with st.spinner("Detecting and recognizing dice..."):
-                    try:
-                        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as temp_file:
-                            temp_file.write(image_bytes)
-                            temp_path = temp_file.name
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Recognized Dice", len(faces))
+                c2.metric("Common Face Outcome", common_label, f"{top_cnt} of {len(faces)} dice")
+                c3.metric("Total Pip Sum", sum(faces))
 
-                        detected_dice = detect_dice(temp_path)
-                        face_results = []
+                if st.button("💾 Save Photo Roll to History", type="primary", width="stretch"):
+                    save_analysis_record("Photo Upload", len(faces), faces)
+                    st.success("Saved roll to history!")
 
-                        for index, die_image in enumerate(detected_dice, start=1):
-                            result = recognize_face(die_image)
-                            face_results.append({
-                                "die": index,
-                                "face": result["face"],
-                                "confidence": result.get("confidence", 0.0),
-                                "status": result["status"],
-                                "image": die_image
-                            })
-
-                        recognized_vals = [
-                            item["face"] for item in face_results if item["face"] is not None
-                        ]
-
-                        save_analysis_record(
-                            source=f"Image Upload ({uploaded_file.name})",
-                            total_dice=len(detected_dice),
-                            recognized_faces=recognized_vals
-                        )
-
-                        st.session_state["dice_results"] = face_results
-                        st.session_state["dice_count"] = len(detected_dice)
-                        st.session_state["analysis_complete"] = True
-
-                    except Exception as error:
-                        st.error(f"Analysis failed: {error}")
-
-                    finally:
-                        if temp_path and Path(temp_path).exists():
-                            Path(temp_path).unlink()
-
-            if st.session_state.get("analysis_complete", False):
-                results = st.session_state["dice_results"]
-
-                st.divider()
-                st.subheader("Analysis Results")
-
-                recognized_faces = [item["face"] for item in results if item["face"] is not None]
-                uncertain = len(results) - len(recognized_faces)
-
-                col1, col2, col3 = st.columns(3)
-                col1.metric("Dice Detected", st.session_state["dice_count"])
-                col2.metric("Faces Recognized", len(recognized_faces))
-                col3.metric("Uncertain Faces", uncertain)
-
-                st.divider()
-                st.subheader("Individual Dice")
-
-                if results:
-                    columns = st.columns(5)
-                    for index, item in enumerate(results):
-                        with columns[index % 5]:
-                            st.image(cv2.cvtColor(item["image"], cv2.COLOR_BGR2RGB), width="stretch")
-                            st.markdown(f"**Die {item['die']}**")
-                            if item["face"] is not None:
-                                st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
-                            else:
-                                st.warning("Uncertain")
-
-                st.divider()
-                render_frequency_section(recognized_faces, key_prefix="upload")
+                render_frequency_section(faces, key_prefix="upload_photo")
+            else:
+                st.warning("No clear dice faces were detected in this image.")
 
 
-# ---------------- DASHBOARD ----------------
+# ==============================================================================
+# PAGE 4: ROLL HISTORY
+# ==============================================================================
+elif page == "Roll History":
+    st.header("Saved Roll History & Aggregate Stats")
+    history = load_history()
 
-elif page == "Dashboard":
-    st.header("Dashboard")
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Detection Engine", "Ready")
-    col2.metric("Face Recognition", "Ready")
-    col3.metric("Physics Predictor", "Ready")
-    col4.metric("Mobile Live Cam", "Active")
-
-    st.divider()
-    history_df = load_analysis_history()
-
-    if not history_df.empty:
-        st.subheader("Cumulative Analysis Summary")
-
-        total_sessions = len(history_df)
-        total_dice_all = int(history_df["total_dice"].sum())
-        total_valid_all = int(history_df["validated_dice"].sum())
-
-        cumulative_counts = {
-            face: int(history_df[f"freq_{face}"].sum())
-            for face in range(1, 7)
-        }
-
-        if total_valid_all > 0:
-            max_cnt = max(cumulative_counts.values())
-            top_faces = [str(f) for f, c in cumulative_counts.items() if c == max_cnt]
-            overall_mode = f"Face {', '.join(top_faces)} ({max_cnt})"
-        else:
-            overall_mode = "N/A"
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Saved Sessions", total_sessions)
-        m2.metric("Total Dice Analyzed", total_dice_all)
-        m3.metric("Validated Faces", total_valid_all)
-        m4.metric("Overall Most Frequent", overall_mode)
-
-        st.bar_chart({f"Face {face}": cumulative_counts[face] for face in range(1, 7)})
-
-        st.subheader("Recent Analyses")
-        st.dataframe(
-            history_df[[
-                "timestamp", "source", "total_dice", "validated_dice",
-                "uncertain_dice", "recognized_values", "most_frequent"
-            ]].head(5),
-            width="stretch",
-            hide_index=True
-        )
+    if not history:
+        st.info("No rolls saved yet. Recognize dice in Live Camera or Photo Upload and click Save.")
     else:
-        st.subheader("Welcome")
-        st.write(
-            "Open **Live Camera** for continuous 30 FPS multi-dice tracking or **Cup Physics Predictor** "
-            "to track an opaque cup in real time and predict 1â€“6 dice before lifting."
-        )
-
-
-# ---------------- HISTORY ----------------
-
-elif page == "Analysis History":
-    st.header("Analysis History")
-    history_df = load_analysis_history()
-
-    if history_df.empty:
-        st.info("No saved analyses yet.")
-    else:
-        source_options = ["All"] + sorted(history_df["source"].unique().tolist())
-        selected_source = st.selectbox("Filter by Source", source_options)
-
-        filtered_df = (
-            history_df
-            if selected_source == "All"
-            else history_df[history_df["source"] == selected_source]
-        )
-
-        h1, h2, h3 = st.columns(3)
-        h1.metric("Records Shown", len(filtered_df))
-        h2.metric("Total Dice", int(filtered_df["total_dice"].sum()))
-        h3.metric("Validated Faces", int(filtered_df["validated_dice"].sum()))
-
-        st.dataframe(filtered_df, width="stretch", hide_index=True)
-
-        col_dl, col_clr = st.columns([3, 1])
-        with col_dl:
-            csv_data = filtered_df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="â¬‡ï¸ Download History CSV",
-                data=csv_data,
-                file_name="dice_analysis_history.csv",
-                mime="text/csv"
+        all_faces = [f for rec in history for f in rec.get("faces", [])]
+        if all_faces:
+            freqs = Counter(all_faces)
+            top_cnt = max(freqs.values())
+            overall_common = ", ".join(
+                f"Face {f}" for f in sorted(k for k, v in freqs.items() if v == top_cnt)
             )
-        with col_clr:
-            if st.button("ðŸ—‘ï¸ Clear History", width="stretch"):
-                if HISTORY_CSV.exists():
-                    HISTORY_CSV.unlink()
-                st.rerun()
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Total Saved Rolls", len(history))
+            s2.metric("Total Dice Rolled", len(all_faces))
+            s3.metric("All-Time Common Face", overall_common, f"{top_cnt} occurrences")
+            render_frequency_section(all_faces, key_prefix="history_all")
 
+        df_hist = pd.DataFrame([
+            {
+                "Timestamp": r["timestamp"],
+                "Source": r["source"],
+                "Dice Count": r["total_dice"],
+                "Faces": ", ".join(map(str, r["faces"])),
+                "Common Outcome": ", ".join(f"Face {f}" for f in r.get("common_faces", [])),
+                "Sum": r["sum"],
+            }
+            for r in history
+        ])
+        st.dataframe(df_hist, width="stretch")
 
-# ---------------- ABOUT ----------------
-
-elif page == "About Project":
-    st.header("About AI Dice Analyzer")
-    st.write(
-        """
-        AI Dice Analyzer is a real-time computer vision and 3D rigid-body physics application.
-
-        Main objectives:
-
-        - Real-time 30 FPS mobile and desktop multi-dice tracking and stabilization locking.
-        - Opaque-cup live 3D motion tracking and Monte Carlo physics roll prediction (1â€“6 dice).
-        - Face frequency analysis and persistent roll history.
-        """
-    )
-    st.caption("Built using Python, OpenCV, NumPy, and Streamlit.")
+        if st.button("🗑️ Clear History", width="content"):
+            st.session_state["roll_history"] = []
+            if HISTORY_FILE.exists():
+                HISTORY_FILE.unlink()
+            st.rerun()

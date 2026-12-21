@@ -268,7 +268,6 @@
       video.srcObject = null;
       hwZoomSupported = false;
 
-      // Keep 640x480 for fast 25-30 FPS mobile decoding and rendering
       const attempts = [];
       if (targetDeviceId) {
         attempts.push({ deviceId: { exact: targetDeviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
@@ -344,7 +343,7 @@
       }
     }
 
-    function captureSnapshotBase64(targetWidth = 640, quality = 0.88) {
+    function captureSnapshotBase64(targetWidth = 640, quality = 0.90) {
       const snap = document.createElement("canvas");
       const vw = video.videoWidth || 640;
       const vh = video.videoHeight || 480;
@@ -357,12 +356,24 @@
 
     function sendDiceFrameToServer(nowMs) {
       lastSendTimestamp = nowMs;
+      const ow = offscreen.width, oh = offscreen.height;
+      const activeBoxes = trackedDice
+        .filter(t => t.hits >= 4)
+        .map(t => ({
+          x: Math.max(0, t.x / ow),
+          y: Math.max(0, t.y / oh),
+          w: Math.min(1, t.w / ow),
+          h: Math.min(1, t.h / oh),
+          js_pips: t.jsPips || 0
+        }));
+
       setComponentValue({
         event_id: Date.now() + "-" + Math.random(),
         action: "dice_frame",
-        b64: captureSnapshotBase64(640, 0.90)
+        b64: captureSnapshotBase64(640, 0.92),
+        boxes: activeBoxes
       });
-      statusBar.textContent = "Reading dice pips with OpenCV...";
+      statusBar.textContent = "Verifying die pips with OpenCV...";
     }
 
     function renderToolbar() {
@@ -398,7 +409,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_initial_dice",
-            b64: captureSnapshotBase64(640, 0.90)
+            b64: captureSnapshotBase64(640, 0.92)
           });
           statusBar.textContent = "Scanned starting dice before covering with cup.";
         };
@@ -441,7 +452,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_verify_lift",
-            b64: captureSnapshotBase64(640, 0.90)
+            b64: captureSnapshotBase64(640, 0.92)
           });
           statusBar.textContent = "Captured final lifted dice for verification.";
         };
@@ -450,7 +461,122 @@
       setFrameHeight();
     }
 
-    // ---- Fast O(1) Grid Die Candidate Detector (< 0.5 ms per call) ----
+    // ---- Strict Die Detector: Square Body + Uniform Surface + 1..6 Compact Pips ----
+    function verifyDieFaceAndCountPips(data, imgW, imgH, bx, by, bw, bh) {
+      // Inspect inner 72% of square (avoids rounded die corners and outer table shadows)
+      const x1 = Math.max(0, Math.floor(bx + bw * 0.14));
+      const y1 = Math.max(0, Math.floor(by + bh * 0.14));
+      const x2 = Math.min(imgW, Math.ceil(bx + bw * 0.86));
+      const y2 = Math.min(imgH, Math.ceil(by + bh * 0.86));
+      const rw = x2 - x1;
+      const rh = y2 - y1;
+      if (rw < 10 || rh < 10) return 0;
+
+      const n = rw * rh;
+      const lumArr = new Uint8Array(n);
+      const hist = new Uint16Array(256);
+
+      let p = 0;
+      for (let y = y1; y < y2; y++) {
+        const rowOff = y * imgW;
+        for (let x = x1; x < x2; x++) {
+          const i = (rowOff + x) * 4;
+          const l = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
+          lumArr[p++] = l;
+          hist[l]++;
+        }
+      }
+
+      // Find 75th percentile luminance = dominant die surface brightness
+      const target75 = Math.floor(n * 0.75);
+      let acc = 0, surfaceLum = 200;
+      for (let l = 0; l < 256; l++) {
+        acc += hist[l];
+        if (acc >= target75) {
+          surfaceLum = l;
+          break;
+        }
+      }
+      if (surfaceLum < 115) return 0;
+
+      // Require >= 55% of the inner face to match the uniform surface color (rejects text/patterns/grids)
+      let uniformCount = 0;
+      for (let k = 0; k < n; k++) {
+        if (Math.abs(lumArr[k] - surfaceLum) <= 34) uniformCount++;
+      }
+      if (uniformCount / n < 0.55) return 0;
+
+      // Build binary mask of dark pips inside the inner face
+      const pipThresh = surfaceLum - 42;
+      const mask = new Uint8Array(n);
+      let darkTotal = 0;
+      for (let k = 0; k < n; k++) {
+        if (lumArr[k] < pipThresh) {
+          mask[k] = 1;
+          darkTotal++;
+        }
+      }
+      const darkRatio = darkTotal / n;
+      if (darkRatio < 0.015 || darkRatio > 0.42) return 0;
+
+      // Connected-component blob count for compact circular pips (must be 1..6)
+      let pipBlobs = 0;
+      const q = new Int16Array(n);
+      const maxPipDim = Math.max(4, Math.floor(Math.min(rw, rh) * 0.42));
+
+      for (let idx = 0; idx < n; idx++) {
+        if (mask[idx] !== 1) continue;
+        mask[idx] = 2;
+        let head = 0, tail = 0;
+        q[tail++] = idx;
+
+        let minX = idx % rw, maxX = minX;
+        let minY = (idx / rw) | 0, maxY = minY;
+        let area = 0;
+
+        while (head < tail) {
+          const cur = q[head++];
+          area++;
+          const cx = cur % rw;
+          const cy = (cur / rw) | 0;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= rh) continue;
+            const rOff = ny * rw;
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = cx + dx;
+              if (nx < 0 || nx >= rw) continue;
+              const nIdx = rOff + nx;
+              if (mask[nIdx] === 1) {
+                mask[nIdx] = 2;
+                q[tail++] = nIdx;
+              }
+            }
+          }
+        }
+
+        const pw = maxX - minX + 1;
+        const ph = maxY - minY + 1;
+        const pAspect = pw / Math.max(ph, 1);
+
+        // Ignore 1px salt noise, but reject elongated lines/borders/text
+        if (area >= 2 && pw <= maxPipDim && ph <= maxPipDim && pAspect >= 0.45 && pAspect <= 2.2) {
+          pipBlobs++;
+          if (pipBlobs > 6) return 0; // More than 6 blobs = not a standard die face
+        } else if (pw > maxPipDim || ph > maxPipDim) {
+          // Large dark bar/edge inside box = non-die rectangular object
+          return 0;
+        }
+      }
+
+      return (pipBlobs >= 1 && pipBlobs <= 6) ? pipBlobs : 0;
+    }
+
     function detectVerifiedDiceCandidates(w, h) {
       drawZoomedVideo(offCtx, w, h);
       const data = offCtx.getImageData(0, 0, w, h).data;
@@ -459,7 +585,7 @@
       for (let y = 0; y < h; y += 8) {
         for (let x = 0; x < w; x += 8) {
           const i = (y * w + x) * 4;
-          const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          const l = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
           lumSum += l;
           lumSqSum += l * l;
           samples++;
@@ -479,9 +605,9 @@
         for (let c = 1; c < cols - 1; c++) {
           const idx = (pyRow + (c * cell + 4)) * 4;
           const R = data[idx], G = data[idx + 1], B = data[idx + 2];
-          const lum = 0.299 * R + 0.587 * G + 0.114 * B;
+          const lum = (77 * R + 150 * G + 29 * B) >> 8;
           const sat = Math.max(R, G, B) - Math.min(R, G, B);
-          if ((lum > brightThresh && sat < 85) || (sat > 95 && lum > 75)) {
+          if ((lum > brightThresh && sat < 80) || (sat > 95 && lum > 80)) {
             grid[r * cols + c] = 1;
           }
         }
@@ -533,45 +659,19 @@
           const aspect = bw / Math.max(bh, 1);
           const fillRatio = count / Math.max(gridW * gridH, 1);
 
-          if (bw < 14 || bh < 14 || bw > w * 0.45 || bh > h * 0.45) continue;
-          if (aspect < 0.65 || aspect > 1.52 || fillRatio < 0.52) continue;
+          // Strict square die check (rejects rectangular books, phones, tiles, and strips)
+          if (bw < 16 || bh < 16 || bw > w * 0.42 || bh > h * 0.42) continue;
+          if (aspect < 0.78 || aspect > 1.28 || fillRatio < 0.62) continue;
 
-          const bx = Math.max(0, minC * cell - 4);
-          const by = Math.max(0, minR * cell - 4);
-          const fbw = Math.min(w - bx, bw + 8);
-          const fbh = Math.min(h - by, bh + 8);
+          const bx = Math.max(0, minC * cell - 2);
+          const by = Math.max(0, minR * cell - 2);
+          const fbw = Math.min(w - bx, bw + 4);
+          const fbh = Math.min(h - by, bh + 4);
 
-          // Verify internal pip contrast (rejects blank white squares)
-          const inX1 = Math.floor(bx + fbw * 0.15);
-          const inY1 = Math.floor(by + fbh * 0.15);
-          const inX2 = Math.floor(bx + fbw * 0.85);
-          const inY2 = Math.floor(by + fbh * 0.85);
+          const detectedPips = verifyDieFaceAndCountPips(data, w, h, bx, by, fbw, fbh);
+          if (detectedPips < 1 || detectedPips > 6) continue;
 
-          let minIn = 255, maxIn = 0, totalSamples = 0;
-          for (let y = inY1; y < inY2; y += 3) {
-            for (let x = inX1; x < inX2; x += 3) {
-              const i = (y * w + x) * 4;
-              const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-              if (l < minIn) minIn = l;
-              if (l > maxIn) maxIn = l;
-              totalSamples++;
-            }
-          }
-          if (totalSamples < 6 || (maxIn - minIn) < 38) continue;
-
-          const midCutoff = minIn + (maxIn - minIn) * 0.45;
-          let darkCount = 0;
-          for (let y = inY1; y < inY2; y += 3) {
-            for (let x = inX1; x < inX2; x += 3) {
-              const i = (y * w + x) * 4;
-              const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-              if (l < midCutoff) darkCount++;
-            }
-          }
-          const darkRatio = darkCount / totalSamples;
-          if (darkRatio < 0.02 || darkRatio > 0.55) continue;
-
-          candidates.push({ x: bx, y: by, w: fbw, h: fbh });
+          candidates.push({ x: bx, y: by, w: fbw, h: fbh, pips: detectedPips });
           if (candidates.length >= 6) return candidates;
         }
       }
@@ -587,7 +687,7 @@
         let bestDist = Infinity;
         const tCx = track.x + track.w / 2;
         const tCy = track.y + track.h / 2;
-        const maxMatchDist = Math.max(20, track.w * 0.7);
+        const maxMatchDist = Math.max(20, track.w * 0.65);
 
         candidates.forEach((cand, idx) => {
           if (usedCandidates.has(idx)) return;
@@ -604,7 +704,7 @@
           usedCandidates.add(bestIdx);
           const cand = candidates[bestIdx];
           const shift = Math.hypot(cand.x - track.x, cand.y - track.y);
-          const alpha = shift < 2.0 ? 0.15 : 0.45;
+          const alpha = shift < 2.0 ? 0.14 : 0.45;
           track.x = track.x * (1 - alpha) + cand.x * alpha;
           track.y = track.y * (1 - alpha) + cand.y * alpha;
           track.w = track.w * (1 - alpha) + cand.w * alpha;
@@ -612,11 +712,23 @@
           track.hits++;
           track.misses = 0;
 
+          // Vote on JS pip count across steady frames
+          track.pipHist[cand.pips] = (track.pipHist[cand.pips] || 0) + 1;
+          let bestPip = cand.pips, bestCnt = 0;
+          for (let f = 1; f <= 6; f++) {
+            if ((track.pipHist[f] || 0) > bestCnt) {
+              bestCnt = track.pipHist[f];
+              bestPip = f;
+            }
+          }
+          track.jsPips = bestPip;
+
           if (shift < 2.0) {
             track.stableFrames++;
           } else if (shift > 5.0) {
             track.stableFrames = 0;
             track.face = null;
+            track.pipHist = {};
           }
         } else {
           track.misses++;
@@ -636,6 +748,8 @@
             hits: 1,
             misses: 0,
             stableFrames: 0,
+            jsPips: cand.pips,
+            pipHist: { [cand.pips]: 1 },
             face: null
           });
         }
@@ -673,12 +787,10 @@
       lastFrameTime = now;
 
       if (video.readyState >= 2 && canvas.width > 0 && !isSwitchingCamera) {
-        // 1. Always render live video at full 25-30 FPS
         drawZoomedVideo(ctx, canvas.width, canvas.height);
         const ow = offscreen.width, oh = offscreen.height;
         const sx = canvas.width / ow, sy = canvas.height / oh;
 
-        // 2. Throttle pixel CV detection to ~12 Hz (every 85ms) so mobile CPU stays fast
         const runCvNow = (now - lastCvTime) >= 85;
         if (runCvNow) lastCvTime = now;
 
@@ -688,7 +800,7 @@
             updateTrackedDice(candidates);
           }
 
-          const activeDice = trackedDice.filter(t => t.hits >= 3);
+          const activeDice = trackedDice.filter(t => t.hits >= 4);
 
           if (serverDetections.length > 0) {
             for (const track of activeDice) {
@@ -715,10 +827,9 @@
             }
           }
 
-          // Auto-send to OpenCV once dice stabilize, with 2.5s cooldown so Streamlit reruns don't choke FPS
           const allSteady = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 6);
           const needsFace = activeDice.some(t => t.face === null);
-          if (allSteady && needsFace && (now - lastSendTimestamp > 2500)) {
+          if (allSteady && needsFace && (now - lastSendTimestamp > 2200)) {
             sendDiceFrameToServer(now);
           }
 
@@ -732,7 +843,7 @@
             ctx.font = "bold 16px sans-serif";
             const tag = hasVerifiedFace
               ? `#${idx + 1} Face: ${t.face} LOCKED`
-              : (t.stableFrames >= 6 ? `#${idx + 1} Reading...` : `#${idx + 1} Stabilizing`);
+              : `#${idx + 1} Est: ${t.jsPips} (${t.stableFrames >= 6 ? "Verifying..." : "Hold"})`;
             ctx.fillText(tag, t.x * sx, Math.max(22, t.y * sy - 6));
           });
 
