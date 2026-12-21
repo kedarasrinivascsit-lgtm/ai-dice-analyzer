@@ -1,4 +1,4 @@
-import streamlit as st
+﻿import streamlit as st
 import streamlit.components.v1 as components
 import cv2
 import numpy as np
@@ -126,7 +126,7 @@ def render_frequency_section(recognized_faces, key_prefix="freq"):
 
     st.dataframe(
         pd.DataFrame(table_rows),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         key=f"{key_prefix}_table"
     )
@@ -328,7 +328,7 @@ def run_physics_on_buffered_frames(frames_payload, initial_faces, cup_diameter_c
 
 st.set_page_config(
     page_title="AI Dice Analyzer",
-    page_icon="🎲",
+    page_icon="ðŸŽ²",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -354,7 +354,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("🎲 AI DICE ANALYZER")
+st.title("ðŸŽ² AI DICE ANALYZER")
 
 NAV_PAGES = [
     "Live Camera",
@@ -433,9 +433,9 @@ if page == "Live Camera":
         cols = st.columns(min(6, max(1, len(live_items))))
         for idx, item in enumerate(live_items):
             with cols[idx % len(cols)]:
-                st.success(f"**Die #{item['id']} → Face {item['face']}** ({item['confidence']:.2f})")
+                st.success(f"**Die #{item['id']} â†’ Face {item['face']}** ({item['confidence']:.2f})")
 
-        if st.button("💾 Save Recognized Roll to History", type="primary", use_container_width=True):
+        if st.button("ðŸ’¾ Save Recognized Roll to History", type="primary", width="stretch"):
             save_analysis_record(
                 source="Live Mobile Camera",
                 total_dice=len(valid_faces),
@@ -446,16 +446,16 @@ if page == "Live Camera":
         render_frequency_section(valid_faces, key_prefix="live_mobile")
     elif st.session_state.get("live_scan_attempted", False):
         st.warning(
-            "Frame captured, but pips were not clear enough yet—use the **+** zoom slider "
+            "Frame captured, but pips were not clear enough yetâ€”use the **+** zoom slider "
             "or improve overhead lighting; auto-retry is active."
         )
 
 # ---------------- CUP PHYSICS PREDICTOR (REAL-TIME MOBILE & DESKTOP) ----------------
 
 elif page == "Cup Physics Predictor":
-    st.header("🔮 Live Opaque Cup Physics Predictor (1–6 Dice)")
+    st.header("ðŸ”® Live Opaque Cup Physics Predictor (1â€“6 Dice)")
 
-    with st.expander("⚙️ Cup & Camera Calibration (1–2 Feet)", expanded=False):
+    with st.expander("âš™ï¸ Cup & Camera Calibration (1â€“2 Feet)", expanded=False):
         cal1, cal2, cal3 = st.columns(3)
         cup_diameter_cm = cal1.number_input(
             "Cup Outer Diameter (cm)", min_value=5.0, max_value=16.0, value=8.5, step=0.5
@@ -487,7 +487,7 @@ elif page == "Cup Physics Predictor":
     setup_col1, setup_col2 = st.columns([1, 2])
     with setup_col1:
         dice_count_input = st.number_input(
-            "Dice Count (1–6)",
+            "Dice Count (1â€“6)",
             min_value=1,
             max_value=6,
             value=min(6, max(1, len(default_init))),
@@ -582,7 +582,7 @@ elif page == "Cup Physics Predictor":
             f"**Actual Most Common Pip:** Face {actual_common} | "
             f"**Actual Total Sum:** {sum(actual_list)}"
         )
-        if st.button("💾 Save Verified Multi-Die Roll to History", use_container_width=True):
+        if st.button("ðŸ’¾ Save Verified Multi-Die Roll to History", width="stretch"):
             save_analysis_record(
                 source=f"Cup Physics Predictor ({len(actual_list)} Dice)",
                 total_dice=len(actual_list),
@@ -609,10 +609,10 @@ elif page == "Analyze Dice":
             st.image(
                 cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB),
                 caption="Uploaded Dice Board",
-                use_container_width=True
+                width="stretch"
             )
 
-            if st.button("🔍 Analyze Dice", type="primary", use_container_width=True):
+            if st.button("ðŸ” Analyze Dice", type="primary", width="stretch"):
                 temp_path = None
                 with st.spinner("Detecting and recognizing dice..."):
                     try:
@@ -675,7 +675,7 @@ elif page == "Analyze Dice":
                     columns = st.columns(5)
                     for index, item in enumerate(results):
                         with columns[index % 5]:
-                            st.image(cv2.cvtColor(item["image"], cv2.COLOR_BGR2RGB), use_container_width=True)
+                            st.image(cv2.cvtColor(item["image"], cv2.COLOR_BGR2RGB), width="stretch")
                             st.markdown(f"**Die {item['die']}**")
                             if item["face"] is not None:
                                 st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
@@ -733,14 +733,14 @@ elif page == "Dashboard":
                 "timestamp", "source", "total_dice", "validated_dice",
                 "uncertain_dice", "recognized_values", "most_frequent"
             ]].head(5),
-            use_container_width=True,
+            width="stretch",
             hide_index=True
         )
     else:
         st.subheader("Welcome")
         st.write(
             "Open **Live Camera** for continuous 30 FPS multi-dice tracking or **Cup Physics Predictor** "
-            "to track an opaque cup in real time and predict 1–6 dice before lifting."
+            "to track an opaque cup in real time and predict 1â€“6 dice before lifting."
         )
 
 
@@ -767,19 +767,19 @@ elif page == "Analysis History":
         h2.metric("Total Dice", int(filtered_df["total_dice"].sum()))
         h3.metric("Validated Faces", int(filtered_df["validated_dice"].sum()))
 
-        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+        st.dataframe(filtered_df, width="stretch", hide_index=True)
 
         col_dl, col_clr = st.columns([3, 1])
         with col_dl:
             csv_data = filtered_df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                label="⬇️ Download History CSV",
+                label="â¬‡ï¸ Download History CSV",
                 data=csv_data,
                 file_name="dice_analysis_history.csv",
                 mime="text/csv"
             )
         with col_clr:
-            if st.button("🗑️ Clear History", use_container_width=True):
+            if st.button("ðŸ—‘ï¸ Clear History", width="stretch"):
                 if HISTORY_CSV.exists():
                     HISTORY_CSV.unlink()
                 st.rerun()
@@ -796,7 +796,7 @@ elif page == "About Project":
         Main objectives:
 
         - Real-time 30 FPS mobile and desktop multi-dice tracking and stabilization locking.
-        - Opaque-cup live 3D motion tracking and Monte Carlo physics roll prediction (1–6 dice).
+        - Opaque-cup live 3D motion tracking and Monte Carlo physics roll prediction (1â€“6 dice).
         - Face frequency analysis and persistent roll history.
         """
     )
