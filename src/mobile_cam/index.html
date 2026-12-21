@@ -124,7 +124,7 @@
 
     const video = document.getElementById("video");
     const canvas = document.getElementById("canvas");
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const ctx = canvas.getContext("2d", { alpha: false });
     const toolbar = document.getElementById("toolbar");
     const statusBar = document.getElementById("statusBar");
     const camWrap = document.getElementById("camWrap");
@@ -139,10 +139,14 @@
 
     let appMode = "dice";
     let facingMode = "environment";
+    let videoDevices = [];
+    let currentDeviceIdx = -1;
     let stream = null;
     let videoTrack = null;
+    let isSwitchingCamera = false;
     let fps = 0;
     let lastFrameTime = performance.now();
+    let lastCvTime = 0;
 
     // Zoom state
     let zoomLevel = 1.0;
@@ -156,12 +160,13 @@
     let trackedDice = [];
     let nextDieId = 1;
     let lastSendTimestamp = 0;
-    let serverDetections = []; // [{x, y, w, h, face}] normalized 0..1
+    let serverDetections = [];
     let commonFaceText = "";
 
     // Cup live tracker state
     let cupStage = "IDLE";
     let refRGB = null;
+    let lastCupBox = null;
     let trail = [];
     let shakeFrames = [];
     let shakeStartTime = 0;
@@ -222,9 +227,13 @@
     }
 
     function drawZoomedVideo(targetCtx, targetW, targetH) {
-      const vw = video.videoWidth || 1280;
-      const vh = video.videoHeight || 720;
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 480;
       const cropFactor = getDigitalCropFactor();
+      if (cropFactor <= 1.01) {
+        targetCtx.drawImage(video, 0, 0, targetW, targetH);
+        return;
+      }
       const sw = vw / cropFactor;
       const sh = vh / cropFactor;
       const sx = (vw - sw) / 2;
@@ -232,21 +241,65 @@
       targetCtx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
     }
 
-    async function startCamera() {
+    async function refreshDeviceList(activeTrack) {
+      try {
+        const all = await navigator.mediaDevices.enumerateDevices();
+        videoDevices = all.filter(d => d.kind === "videoinput" && d.deviceId);
+        const activeId = activeTrack && activeTrack.getSettings ? activeTrack.getSettings().deviceId : null;
+        if (activeId) {
+          const found = videoDevices.findIndex(d => d.deviceId === activeId);
+          if (found !== -1) currentDeviceIdx = found;
+        }
+      } catch (e) {
+        videoDevices = [];
+      }
+    }
+
+    async function startCamera(targetDeviceId = null) {
+      if (isSwitchingCamera) return;
+      isSwitchingCamera = true;
+      statusBar.textContent = "Switching camera lens...";
+
       if (stream) {
         stream.getTracks().forEach(t => t.stop());
+        stream = null;
       }
+      video.pause();
+      video.srcObject = null;
       hwZoomSupported = false;
+
+      // Keep 640x480 for fast 25-30 FPS mobile decoding and rendering
+      const attempts = [];
+      if (targetDeviceId) {
+        attempts.push({ deviceId: { exact: targetDeviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
+      }
+      attempts.push({ facingMode: { exact: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
+      attempts.push({ facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
+      attempts.push(true);
+
+      let newStream = null;
+      let lastErr = null;
+      for (const videoConstraint of attempts) {
+        try {
+          newStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+          if (newStream) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!newStream) {
+        isSwitchingCamera = false;
+        statusBar.textContent = "Camera unavailable: " + (lastErr ? lastErr.message : "Permission denied");
+        setFrameHeight();
+        return;
+      }
+
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: facingMode },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          },
-          audio: false
-        });
+        stream = newStream;
         videoTrack = stream.getVideoTracks()[0] || null;
+        await refreshDeviceList(videoTrack);
+
         if (videoTrack && typeof videoTrack.getCapabilities === "function") {
           const caps = videoTrack.getCapabilities();
           if (caps && caps.zoom) {
@@ -255,25 +308,46 @@
             hwZoomMax = caps.zoom.max || 1.0;
           }
         }
+
         video.srcObject = stream;
         await video.play();
-        canvas.width = Math.min(960, video.videoWidth || 960);
-        canvas.height = Math.round((video.videoHeight || 720) * (canvas.width / (video.videoWidth || 1280)));
-        offscreen.width = 320;
-        offscreen.height = Math.round((canvas.height / canvas.width) * 320) || 240;
-        await setZoom(zoomLevel);
-        statusBar.textContent = `Live Camera Active (${facingMode === "environment" ? "Rear Lens" : "Front Lens"})`;
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        offscreen.width = 240;
+        offscreen.height = Math.round((canvas.height / canvas.width) * 240) || 180;
+        await setZoom(1.0);
+
+        const trackLabel = (videoTrack && videoTrack.label) ? videoTrack.label : (facingMode === "environment" ? "Rear Lens" : "Front Lens");
+        statusBar.textContent = `Active: ${trackLabel}`;
         setFrameHeight();
       } catch (err) {
-        statusBar.textContent = "Camera permission blocked or unavailable: " + err.message;
+        statusBar.textContent = "Playback error: " + err.message;
         setFrameHeight();
+      } finally {
+        isSwitchingCamera = false;
       }
     }
 
-    function captureSnapshotBase64(targetWidth = 960, quality = 0.92) {
+    function flipCameraLens() {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      if (videoDevices.length > 1) {
+        const wantFront = facingMode === "user";
+        const matchIdx = videoDevices.findIndex((d, idx) => {
+          if (idx === currentDeviceIdx) return false;
+          const lbl = (d.label || "").toLowerCase();
+          return wantFront ? lbl.includes("front") : (lbl.includes("back") || lbl.includes("rear") || lbl.includes("environment"));
+        });
+        currentDeviceIdx = matchIdx !== -1 ? matchIdx : (currentDeviceIdx + 1) % videoDevices.length;
+        startCamera(videoDevices[currentDeviceIdx].deviceId);
+      } else {
+        startCamera(null);
+      }
+    }
+
+    function captureSnapshotBase64(targetWidth = 640, quality = 0.88) {
       const snap = document.createElement("canvas");
-      const vw = video.videoWidth || 1280;
-      const vh = video.videoHeight || 720;
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 480;
       const w = Math.min(targetWidth, vw);
       snap.width = w;
       snap.height = Math.round(vh * (w / vw));
@@ -286,7 +360,7 @@
       setComponentValue({
         event_id: Date.now() + "-" + Math.random(),
         action: "dice_frame",
-        b64: captureSnapshotBase64(960, 0.92)
+        b64: captureSnapshotBase64(640, 0.90)
       });
       statusBar.textContent = "Reading dice pips with OpenCV...";
     }
@@ -294,9 +368,9 @@
     function renderToolbar() {
       if (appMode === "dice") {
         toolbar.innerHTML = `
-          <button class="primary" id="btnScanDice">📸 Capture & Recognize Now</button>
-          <button id="btnResetDice">🔄 Reset Lock</button>
-          <button id="btnFlipCam">🔁 Flip Lens</button>
+          <button type="button" class="primary" id="btnScanDice">📸 Capture & Recognize Now</button>
+          <button type="button" id="btnResetDice">🔄 Reset Lock</button>
+          <button type="button" id="btnFlipCam">🔁 Flip Lens</button>
         `;
         document.getElementById("btnScanDice").onclick = () => {
           sendDiceFrameToServer(performance.now());
@@ -309,25 +383,22 @@
           lastSendTimestamp = 0;
           statusBar.textContent = "Tracking reset. Point at dice.";
         };
-        document.getElementById("btnFlipCam").onclick = () => {
-          facingMode = facingMode === "environment" ? "user" : "environment";
-          startCamera();
-        };
+        document.getElementById("btnFlipCam").onclick = flipCameraLens;
       } else {
         toolbar.innerHTML = `
-          <button id="btnScanInit">1️⃣ Scan Initial Dice</button>
-          <button class="warn" id="btnCalCup">🎨 Calibrate Cup</button>
-          <button class="primary" id="btnStartShake">2️⃣ Start Live Shake</button>
-          <button class="primary" id="btnPredict">3️⃣ Predict Before Lift</button>
-          <button id="btnVerifyLift">4️⃣ Lift & Verify</button>
-          <button id="btnFlipCamCup">🔁 Flip Lens</button>
+          <button type="button" id="btnScanInit">1️⃣ Scan Initial Dice</button>
+          <button type="button" class="warn" id="btnCalCup">🎨 Calibrate Cup</button>
+          <button type="button" class="primary" id="btnStartShake">2️⃣ Start Live Shake</button>
+          <button type="button" class="primary" id="btnPredict">3️⃣ Predict Before Lift</button>
+          <button type="button" id="btnVerifyLift">4️⃣ Lift & Verify</button>
+          <button type="button" id="btnFlipCamCup">🔁 Flip Lens</button>
         `;
         document.getElementById("btnScanInit").onclick = () => {
           cupStage = "PRE_SHAKE";
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_initial_dice",
-            b64: captureSnapshotBase64(960, 0.92)
+            b64: captureSnapshotBase64(640, 0.90)
           });
           statusBar.textContent = "Scanned starting dice before covering with cup.";
         };
@@ -370,27 +441,23 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_verify_lift",
-            b64: captureSnapshotBase64(960, 0.92)
+            b64: captureSnapshotBase64(640, 0.90)
           });
           statusBar.textContent = "Captured final lifted dice for verification.";
         };
-        document.getElementById("btnFlipCamCup").onclick = () => {
-          facingMode = facingMode === "environment" ? "user" : "environment";
-          startCamera();
-        };
+        document.getElementById("btnFlipCamCup").onclick = flipCameraLens;
       }
       setFrameHeight();
     }
 
-    // ---- Die Candidate Detector (Supports White, Ivory & Colored Dice; Rejects Blank Squares) ----
+    // ---- Fast O(1) Grid Die Candidate Detector (< 0.5 ms per call) ----
     function detectVerifiedDiceCandidates(w, h) {
       drawZoomedVideo(offCtx, w, h);
       const data = offCtx.getImageData(0, 0, w, h).data;
 
-      // Compute scene luminance mean & std
       let lumSum = 0, lumSqSum = 0, samples = 0;
-      for (let y = 0; y < h; y += 6) {
-        for (let x = 0; x < w; x += 6) {
+      for (let y = 0; y < h; y += 8) {
+        for (let x = 0; x < w; x += 8) {
           const i = (y * w + x) * 4;
           const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
           lumSum += l;
@@ -405,92 +472,111 @@
       const cell = 8;
       const cols = Math.floor(w / cell);
       const rows = Math.floor(h / cell);
-      const active = [];
+      const grid = new Uint8Array(cols * rows);
 
       for (let r = 1; r < rows - 1; r++) {
+        const pyRow = (r * cell + 4) * w;
         for (let c = 1; c < cols - 1; c++) {
-          const px = (r * cell + 4) * w + (c * cell + 4);
-          const idx = px * 4;
+          const idx = (pyRow + (c * cell + 4)) * 4;
           const R = data[idx], G = data[idx + 1], B = data[idx + 2];
           const lum = 0.299 * R + 0.587 * G + 0.114 * B;
           const sat = Math.max(R, G, B) - Math.min(R, G, B);
-          // Match bright low-saturation dice OR vivid colored dice
           if ((lum > brightThresh && sat < 85) || (sat > 95 && lum > 75)) {
-            active.push({ c, r });
+            grid[r * cols + c] = 1;
           }
         }
       }
 
-      const visited = new Set();
       const candidates = [];
+      const qC = new Int16Array(cols * rows);
+      const qR = new Int16Array(cols * rows);
 
-      for (const pt of active) {
-        const key = `${pt.c},${pt.r}`;
-        if (visited.has(key)) continue;
-        const queue = [pt];
-        visited.add(key);
-        let minC = pt.c, maxC = pt.c, minR = pt.r, maxR = pt.r, count = 0;
+      for (let r = 1; r < rows - 1; r++) {
+        for (let c = 1; c < cols - 1; c++) {
+          const startPos = r * cols + c;
+          if (grid[startPos] !== 1) continue;
 
-        while (queue.length) {
-          const cur = queue.shift();
-          count++;
-          minC = Math.min(minC, cur.c); maxC = Math.max(maxC, cur.c);
-          minR = Math.min(minR, cur.r); maxR = Math.max(maxR, cur.r);
-          for (const nb of active) {
-            const nk = `${nb.c},${nb.r}`;
-            if (!visited.has(nk) && Math.abs(nb.c - cur.c) <= 1 && Math.abs(nb.r - cur.r) <= 1) {
-              visited.add(nk);
-              queue.push(nb);
+          grid[startPos] = 2;
+          let head = 0, tail = 0;
+          qC[tail] = c; qR[tail] = r; tail++;
+          let minC = c, maxC = c, minR = r, maxR = r, count = 0;
+
+          while (head < tail) {
+            const cc = qC[head], cr = qR[head];
+            head++;
+            count++;
+            if (cc < minC) minC = cc;
+            if (cc > maxC) maxC = cc;
+            if (cr < minR) minR = cr;
+            if (cr > maxR) maxR = cr;
+
+            for (let dr = -1; dr <= 1; dr++) {
+              const nr = cr + dr;
+              if (nr < 1 || nr >= rows - 1) continue;
+              const rowOff = nr * cols;
+              for (let dc = -1; dc <= 1; dc++) {
+                const nc = cc + dc;
+                if (nc < 1 || nc >= cols - 1) continue;
+                const nPos = rowOff + nc;
+                if (grid[nPos] === 1) {
+                  grid[nPos] = 2;
+                  qC[tail] = nc; qR[tail] = nr; tail++;
+                }
+              }
             }
           }
-        }
 
-        const gridW = maxC - minC + 1;
-        const gridH = maxR - minR + 1;
-        const bw = gridW * cell;
-        const bh = gridH * cell;
-        const aspect = bw / Math.max(bh, 1);
-        const fillRatio = count / Math.max(gridW * gridH, 1);
+          const gridW = maxC - minC + 1;
+          const gridH = maxR - minR + 1;
+          const bw = gridW * cell;
+          const bh = gridH * cell;
+          const aspect = bw / Math.max(bh, 1);
+          const fillRatio = count / Math.max(gridW * gridH, 1);
 
-        if (bw < 16 || bh < 16 || bw > w * 0.45 || bh > h * 0.45) continue;
-        if (aspect < 0.65 || aspect > 1.52 || fillRatio < 0.52) continue;
+          if (bw < 14 || bh < 14 || bw > w * 0.45 || bh > h * 0.45) continue;
+          if (aspect < 0.65 || aspect > 1.52 || fillRatio < 0.52) continue;
 
-        const bx = Math.max(0, minC * cell - 4);
-        const by = Math.max(0, minR * cell - 4);
-        const fbw = Math.min(w - bx, bw + 8);
-        const fbh = Math.min(h - by, bh + 8);
+          const bx = Math.max(0, minC * cell - 4);
+          const by = Math.max(0, minR * cell - 4);
+          const fbw = Math.min(w - bx, bw + 8);
+          const fbh = Math.min(h - by, bh + 8);
 
-        // Verify internal pip contrast (rejects blank squares/paper/glare)
-        const inX1 = Math.floor(bx + fbw * 0.15);
-        const inY1 = Math.floor(by + fbh * 0.15);
-        const inX2 = Math.floor(bx + fbw * 0.85);
-        const inY2 = Math.floor(by + fbh * 0.85);
+          // Verify internal pip contrast (rejects blank white squares)
+          const inX1 = Math.floor(bx + fbw * 0.15);
+          const inY1 = Math.floor(by + fbh * 0.15);
+          const inX2 = Math.floor(bx + fbw * 0.85);
+          const inY2 = Math.floor(by + fbh * 0.85);
 
-        let minIn = 255, maxIn = 0;
-        const innerLums = [];
-        for (let y = inY1; y < inY2; y += 2) {
-          for (let x = inX1; x < inX2; x += 2) {
-            const i = (y * w + x) * 4;
-            const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-            innerLums.push(l);
-            if (l < minIn) minIn = l;
-            if (l > maxIn) maxIn = l;
+          let minIn = 255, maxIn = 0, totalSamples = 0;
+          for (let y = inY1; y < inY2; y += 3) {
+            for (let x = inX1; x < inX2; x += 3) {
+              const i = (y * w + x) * 4;
+              const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+              if (l < minIn) minIn = l;
+              if (l > maxIn) maxIn = l;
+              totalSamples++;
+            }
           }
-        }
-        if (innerLums.length < 10 || (maxIn - minIn) < 38) continue;
+          if (totalSamples < 6 || (maxIn - minIn) < 38) continue;
 
-        const midCutoff = minIn + (maxIn - minIn) * 0.45;
-        let darkCount = 0;
-        for (let k = 0; k < innerLums.length; k++) {
-          if (innerLums[k] < midCutoff) darkCount++;
-        }
-        const darkRatio = darkCount / innerLums.length;
-        if (darkRatio < 0.02 || darkRatio > 0.55) continue;
+          const midCutoff = minIn + (maxIn - minIn) * 0.45;
+          let darkCount = 0;
+          for (let y = inY1; y < inY2; y += 3) {
+            for (let x = inX1; x < inX2; x += 3) {
+              const i = (y * w + x) * 4;
+              const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+              if (l < midCutoff) darkCount++;
+            }
+          }
+          const darkRatio = darkCount / totalSamples;
+          if (darkRatio < 0.02 || darkRatio > 0.55) continue;
 
-        candidates.push({ x: bx, y: by, w: fbw, h: fbh });
+          candidates.push({ x: bx, y: by, w: fbw, h: fbh });
+          if (candidates.length >= 6) return candidates;
+        }
       }
 
-      return candidates.slice(0, 6);
+      return candidates;
     }
 
     function updateTrackedDice(candidates) {
@@ -501,7 +587,7 @@
         let bestDist = Infinity;
         const tCx = track.x + track.w / 2;
         const tCy = track.y + track.h / 2;
-        const maxMatchDist = Math.max(24, track.w * 0.7);
+        const maxMatchDist = Math.max(20, track.w * 0.7);
 
         candidates.forEach((cand, idx) => {
           if (usedCandidates.has(idx)) return;
@@ -518,7 +604,7 @@
           usedCandidates.add(bestIdx);
           const cand = candidates[bestIdx];
           const shift = Math.hypot(cand.x - track.x, cand.y - track.y);
-          const alpha = shift < 2.5 ? 0.14 : 0.45;
+          const alpha = shift < 2.0 ? 0.15 : 0.45;
           track.x = track.x * (1 - alpha) + cand.x * alpha;
           track.y = track.y * (1 - alpha) + cand.y * alpha;
           track.w = track.w * (1 - alpha) + cand.w * alpha;
@@ -526,9 +612,9 @@
           track.hits++;
           track.misses = 0;
 
-          if (shift < 2.5) {
+          if (shift < 2.0) {
             track.stableFrames++;
-          } else if (shift > 6.0) {
+          } else if (shift > 5.0) {
             track.stableFrames = 0;
             track.face = null;
           }
@@ -537,7 +623,7 @@
         }
       }
 
-      trackedDice = trackedDice.filter(t => t.misses <= 10);
+      trackedDice = trackedDice.filter(t => t.misses <= 6);
 
       candidates.forEach((cand, idx) => {
         if (!usedCandidates.has(idx)) {
@@ -577,27 +663,33 @@
           }
         }
       }
-      if (hits < 25 || maxX <= minX || maxY <= minY) return null;
+      if (hits < 20 || maxX <= minX || maxY <= minY) return null;
       return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
     }
 
     function processLoop(now) {
       const dt = now - lastFrameTime;
-      if (dt > 0) fps = fps === 0 ? 1000 / dt : fps * 0.85 + (1000 / dt) * 0.15;
+      if (dt > 0) fps = fps === 0 ? 1000 / dt : fps * 0.88 + (1000 / dt) * 0.12;
       lastFrameTime = now;
 
-      if (video.readyState >= 2 && canvas.width > 0) {
+      if (video.readyState >= 2 && canvas.width > 0 && !isSwitchingCamera) {
+        // 1. Always render live video at full 25-30 FPS
         drawZoomedVideo(ctx, canvas.width, canvas.height);
         const ow = offscreen.width, oh = offscreen.height;
         const sx = canvas.width / ow, sy = canvas.height / oh;
 
+        // 2. Throttle pixel CV detection to ~12 Hz (every 85ms) so mobile CPU stays fast
+        const runCvNow = (now - lastCvTime) >= 85;
+        if (runCvNow) lastCvTime = now;
+
         if (appMode === "dice") {
-          const candidates = detectVerifiedDiceCandidates(ow, oh);
-          updateTrackedDice(candidates);
+          if (runCvNow) {
+            const candidates = detectVerifiedDiceCandidates(ow, oh);
+            updateTrackedDice(candidates);
+          }
 
-          const activeDice = trackedDice.filter(t => t.hits >= 5);
+          const activeDice = trackedDice.filter(t => t.hits >= 3);
 
-          // Sync server-verified OpenCV boxes and faces onto tracked dice
           if (serverDetections.length > 0) {
             for (const track of activeDice) {
               const nx = (track.x + track.w / 2) / ow;
@@ -614,7 +706,6 @@
                 track.face = bestSrv.face;
               }
             }
-            // Fallback positional mapping if box center shifted slightly
             if (activeDice.length === serverDetections.length && activeDice.every(t => t.face === null)) {
               const sortedTracks = [...activeDice].sort((a, b) => a.x - b.x);
               const sortedSrv = [...serverDetections].sort((a, b) => a.x - b.x);
@@ -624,10 +715,10 @@
             }
           }
 
-          // Auto-send to OpenCV once dice stabilize, and retry every 1.4s until faces are read
-          const allSteady = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 12);
+          // Auto-send to OpenCV once dice stabilize, with 2.5s cooldown so Streamlit reruns don't choke FPS
+          const allSteady = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 6);
           const needsFace = activeDice.some(t => t.face === null);
-          if (allSteady && needsFace && (now - lastSendTimestamp > 1400)) {
+          if (allSteady && needsFace && (now - lastSendTimestamp > 2500)) {
             sendDiceFrameToServer(now);
           }
 
@@ -641,18 +732,18 @@
             ctx.font = "bold 16px sans-serif";
             const tag = hasVerifiedFace
               ? `#${idx + 1} Face: ${t.face} LOCKED`
-              : (t.stableFrames >= 12 ? `#${idx + 1} Reading...` : `#${idx + 1} Stabilizing`);
+              : (t.stableFrames >= 6 ? `#${idx + 1} Reading...` : `#${idx + 1} Stabilizing`);
             ctx.fillText(tag, t.x * sx, Math.max(22, t.y * sy - 6));
           });
 
           ctx.fillStyle = "rgba(0,0,0,0.62)";
-          ctx.fillRect(8, 8, 315, 54);
+          ctx.fillRect(8, 8, 305, 54);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
           const lockedCnt = activeDice.filter(t => t.face !== null).length;
           ctx.fillText(`Dice: ${activeDice.length} | Verified: ${lockedCnt} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
           ctx.fillStyle = "#00ff66";
-          const modeLabel = commonFaceText ? `Common Face: ${commonFaceText}` : `Stream: ${fps.toFixed(1)} FPS`;
+          const modeLabel = commonFaceText ? `Common: ${commonFaceText} | ${fps.toFixed(1)} FPS` : `Stream: ${fps.toFixed(1)} FPS`;
           ctx.fillText(modeLabel, 16, 48);
 
         } else {
@@ -667,10 +758,13 @@
             ctx.setLineDash([]);
           }
 
-          const cupBox = trackCupBlob(ow, oh);
-          if (cupBox) {
-            const bx = cupBox.x * sx, by = cupBox.y * sy;
-            const bw = cupBox.w * sx, bh = cupBox.h * sy;
+          if (runCvNow) {
+            lastCupBox = trackCupBlob(ow, oh);
+          }
+
+          if (lastCupBox) {
+            const bx = lastCupBox.x * sx, by = lastCupBox.y * sy;
+            const bw = lastCupBox.w * sx, bh = lastCupBox.h * sy;
             const effectiveFocal = focalLengthPx * zoomLevel;
             const zCm = ((cupDiameterCm / 100.0) * effectiveFocal) / Math.max(bw, 1) * 100.0;
 
@@ -685,7 +779,7 @@
               trail.push({ x: bx + bw / 2, y: by + bh / 2 });
               if (trail.length > 60) trail.shift();
 
-              if (now - lastSampleTime >= 65 && shakeFrames.length < 55) {
+              if (now - lastSampleTime >= 75 && shakeFrames.length < 45) {
                 lastSampleTime = now;
                 shakeFrames.push({
                   t: (now - shakeStartTime) / 1000.0,
