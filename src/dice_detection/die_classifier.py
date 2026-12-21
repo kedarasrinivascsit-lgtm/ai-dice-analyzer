@@ -444,27 +444,40 @@ def get_die_gate_classifier():
     return _GATE_CLASSIFIER
 
 
-def verify_and_classify_die(crop_bgr, min_die_prob=0.62):
+def verify_and_classify_die(crop_bgr, min_die_prob=0.58):
     """
     End-to-end ML + geometric verifier tuned for real camera frames:
-    1. Rectifies top face to 128x128
-    2. Extracts multi-threshold circular pips
-    3. Normalizes pip constellation & snaps to exact 3x3 canonical d6 bitmasks
+    1. Tests full crop and upper top-face sub-crop (isolates top face from 3D side faces)
+    2. Perspective-rectifies top face to 128x128
+    3. Snaps circular pips onto exact 3x3 canonical d6 bitmasks
     4. Scores 32-D visual feature vector with DieGateClassifier
     """
-    rect = rectify_top_face(crop_bgr)
-    if rect is None:
+    if crop_bgr is None or crop_bgr.size == 0:
         return False, None, 0.0
 
-    pips = extract_rectified_pips(rect)
-    face_val, align_score, snap_err = match_canonical_3x3_grid(pips)
-    if face_val is None:
-        return False, None, 0.0
+    h, w = crop_bgr.shape[:2]
+    crops_to_try = [crop_bgr]
+    if h >= 28 and w >= 24:
+        # Upper 74% isolates the top face when a 3D die shows a lower side face
+        crops_to_try.append(crop_bgr[: int(h * 0.74), :])
 
     gate = get_die_gate_classifier()
-    die_prob = gate.predict_die_probability(rect, pips, snap_err)
-    if die_prob < min_die_prob:
-        return False, None, round(die_prob, 3)
+    best_result = (False, None, 0.0)
 
-    final_conf = round(0.55 * die_prob + 0.45 * align_score, 3)
-    return True, int(face_val), final_conf
+    for sub_crop in crops_to_try:
+        rect = rectify_top_face(sub_crop)
+        if rect is None:
+            continue
+
+        pips = extract_rectified_pips(rect)
+        face_val, align_score, snap_err = match_canonical_3x3_grid(pips)
+        if face_val is None:
+            continue
+
+        die_prob = gate.predict_die_probability(rect, pips, snap_err)
+        if die_prob >= min_die_prob:
+            final_conf = round(0.55 * die_prob + 0.45 * align_score, 3)
+            if final_conf > best_result[2]:
+                best_result = (True, int(face_val), final_conf)
+
+    return best_result
