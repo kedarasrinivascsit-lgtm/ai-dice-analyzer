@@ -77,10 +77,10 @@ def detect_pip_centers(mask, min_area, max_area):
             "ratio": round(ratio, 3),
         })
 
-        if circularity < 0.52:
+        if circularity < 0.48:
             continue
 
-        if not 0.55 <= ratio <= 1.85:
+        if not 0.48 <= ratio <= 2.10:
             continue
 
         centers.append((x + w / 2.0, y + h / 2.0))
@@ -90,7 +90,7 @@ def detect_pip_centers(mask, min_area, max_area):
 
 def filter_interior_pips(mask, min_area, max_area):
     h_m, w_m = mask.shape[:2]
-    margin = max(2, int(min(w_m, h_m) * 0.05))
+    margin = max(2, int(min(w_m, h_m) * 0.04))
 
     interior = mask.copy()
     interior[:margin, :] = 0
@@ -101,7 +101,7 @@ def filter_interior_pips(mask, min_area, max_area):
     return detect_pip_centers(interior, min_area, max_area)
 
 
-def remove_duplicate_pips(centers, minimum_distance=5):
+def remove_duplicate_pips(centers, minimum_distance=4):
     unique = []
     for center in centers:
         duplicate = False
@@ -120,23 +120,24 @@ def inspect_pip_evidence(candidate):
         return False, {}
 
     height, width = candidate.shape[:2]
-    if width < 22 or height < 22:
+    if width < 20 or height < 20:
         return False, {}
 
     gray = cv2.cvtColor(candidate, cv2.COLOR_BGR2GRAY)
 
-    # Check surface uniformity: a die face has a dominant clean background color
-    p80 = float(np.percentile(gray, 80))
-    uniform_ratio = float(np.mean(np.abs(gray.astype(np.float32) - p80) <= 38.0))
-    if uniform_ratio < 0.48:
-        return False, {"reason": "non_uniform_surface"}
+    # Works for both light dice (dark pips) and dark/colored dice (bright pips)
+    contrast_span = float(np.percentile(gray, 92) - np.percentile(gray, 8))
+    if contrast_span < 32.0:
+        return False, {"reason": "low_contrast"}
 
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
     candidate_area = width * height
-    min_pip_area = max(16, candidate_area * 0.0012)
-    max_pip_area = candidate_area * 0.032
+    min_pip_area = max(6.0, candidate_area * 0.0012)
+    max_pip_area = candidate_area * 0.045
 
-    _, otsu = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # Check both dark pips on light faces and light pips on dark/colored faces
+    _, otsu_dark = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    _, otsu_light = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     block_size = min(31, (min(width, height) // 2) * 2 - 1)
     block_size = max(11, block_size)
@@ -146,42 +147,35 @@ def inspect_pip_evidence(candidate):
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         block_size,
-        7,
+        6,
     )
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    otsu_clean = cv2.morphologyEx(otsu, cv2.MORPH_OPEN, kernel)
+    otsu_dark_clean = cv2.morphologyEx(otsu_dark, cv2.MORPH_OPEN, kernel)
+    otsu_light_clean = cv2.morphologyEx(otsu_light, cv2.MORPH_OPEN, kernel)
     adaptive_clean = cv2.morphologyEx(adaptive, cv2.MORPH_OPEN, kernel)
 
-    otsu_centers, otsu_details = filter_interior_pips(otsu_clean, min_pip_area, max_pip_area)
+    dark_centers, dark_details = filter_interior_pips(otsu_dark_clean, min_pip_area, max_pip_area)
+    light_centers, _ = filter_interior_pips(otsu_light_clean, min_pip_area, max_pip_area)
     adaptive_centers, adaptive_details = filter_interior_pips(adaptive_clean, min_pip_area, max_pip_area)
 
+    best_otsu = dark_centers if len(dark_centers) >= len(light_centers) else light_centers
     all_centers = remove_duplicate_pips(
-        otsu_centers + adaptive_centers,
-        minimum_distance=max(4, min(width, height) * 0.03),
+        best_otsu + adaptive_centers,
+        minimum_distance=max(3.5, min(width, height) * 0.025),
     )
 
-    # Reject textured rectangles/text blocks with > 14 speckles (max visible on 3 faces of a d6 is 15)
-    if len(all_centers) > 15 or len(otsu_centers) > 14:
+    # Reject dense text/clutter (> 16 speckles)
+    if len(all_centers) > 16:
         return False, {"reason": "too_many_blobs", "unique_count": len(all_centers)}
 
-    strong_adaptive = [
-        d for d in adaptive_details
-        if d["circularity"] >= 0.68 and 0.62 <= d["ratio"] <= 1.55
-    ]
-
-    valid_pip_evidence = (
-        (1 <= len(otsu_centers) <= 14)
-        or (2 <= len(strong_adaptive) <= 12)
-        or (len(strong_adaptive) == 1 and strong_adaptive[0]["circularity"] >= 0.76)
-    )
+    valid_pip_evidence = (1 <= len(best_otsu) <= 15) or (1 <= len(adaptive_centers) <= 15)
 
     diagnostics = {
-        "otsu_count": len(otsu_centers),
+        "otsu_count": len(best_otsu),
         "adaptive_count": len(adaptive_centers),
-        "strong_adaptive_count": len(strong_adaptive),
         "unique_count": len(all_centers),
-        "otsu_details": otsu_details,
+        "otsu_details": dark_details,
         "adaptive_details": adaptive_details,
     }
 
@@ -206,10 +200,10 @@ def detect_dice_in_frame(frame):
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
 
     median = np.median(blurred)
-    lower = int(max(25, 0.66 * median))
+    lower = int(max(20, 0.60 * median))
     upper = int(min(220, 1.33 * median))
     if upper <= lower:
-        upper = lower + 50
+        upper = lower + 45
 
     edges = cv2.Canny(blurred, lower, upper)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
@@ -220,8 +214,8 @@ def detect_dice_in_frame(frame):
     detections = []
     candidate_reports = []
     frame_area = small_frame.shape[0] * small_frame.shape[1]
-    min_area = frame_area * 0.0035
-    max_area = frame_area * 0.18
+    min_area = frame_area * 0.0025
+    max_area = frame_area * 0.22
 
     for idx, contour in enumerate(contours, start=1):
         area = cv2.contourArea(contour)
@@ -234,24 +228,23 @@ def detect_dice_in_frame(frame):
             continue
 
         solidity = area / hull_area
-        if solidity < 0.72:
+        if solidity < 0.68:
             continue
 
         x, y, w, h = cv2.boundingRect(hull)
-        if w < 22 or h < 22:
+        if w < 20 or h < 20:
             continue
 
-        # Tight square/cuboid bounding box ratio (rejects elongated books/phones/rulers)
         ratio = w / float(h)
-        if not 0.68 <= ratio <= 1.48:
+        if not 0.65 <= ratio <= 1.55:
             continue
 
         rectangularity = area / float(w * h)
-        if rectangularity < 0.48:
+        if rectangularity < 0.44:
             continue
 
-        padding_x = max(2, int(w * 0.03))
-        padding_y = max(2, int(h * 0.03))
+        padding_x = max(2, int(w * 0.04))
+        padding_y = max(2, int(h * 0.04))
         x1 = max(0, x - padding_x)
         y1 = max(0, y - padding_y)
         x2 = min(small_frame.shape[1], x + w + padding_x)
