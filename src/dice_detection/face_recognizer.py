@@ -1,4 +1,4 @@
-from src.dice_detection.die_classifier import verify_and_classify_die
+from .die_classifier import verify_and_classify_die
 
 
 def recognize_face(die_image):
