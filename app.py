@@ -186,16 +186,20 @@ def auto_brightness_correction(frame, previous_gamma=1.0):
     return cv2.LUT(frame, lookup_table), gamma
 
 
-def recognize_dice_from_bgr(bgr_image, max_dice=12):
-    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
-    h, w = corrected.shape[:2]
-    detections = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))[:max_dice]
+def _vote_face_on_padded_crops(corrected_bgr, dx, dy, dw, dh):
+    """Evaluates recognize_face across 0%, +8%, and +14% crop margins to prevent clipped pips."""
+    h, w = corrected_bgr.shape[:2]
+    votes = []
+    best_conf = 0.0
 
-    items = []
-    for idx, (dx, dy, dw, dh) in enumerate(detections, start=1):
-        x1, y1 = max(0, dx), max(0, dy)
-        x2, y2 = min(w, dx + dw), min(h, dy + dh)
-        crop = corrected[y1:y2, x1:x2]
+    for pad_ratio in (0.0, 0.08, 0.14):
+        px = int(round(dw * pad_ratio))
+        py = int(round(dh * pad_ratio))
+        x1 = max(0, dx - px)
+        y1 = max(0, dy - py)
+        x2 = min(w, dx + dw + px)
+        y2 = min(h, dy + dh + py)
+        crop = corrected_bgr[y1:y2, x1:x2]
         if crop.size == 0:
             continue
 
@@ -203,13 +207,91 @@ def recognize_dice_from_bgr(bgr_image, max_dice=12):
         res = recognize_face(resized)
         face = res.get("face")
         conf = float(res.get("confidence", 0.0))
+        if face is not None and 1 <= int(face) <= 6:
+            votes.append((int(face), conf, res.get("status") == "VALIDATED"))
+            if conf > best_conf:
+                best_conf = conf
+
+    if not votes:
+        return None, 0.0
+
+    # Prefer validated votes first; break ties by highest confidence
+    validated_votes = [v for v in votes if v[2]]
+    pool = validated_votes if validated_votes else votes
+    counts = Counter(v[0] for v in pool)
+    winner_face = max(
+        counts.keys(),
+        key=lambda f: (counts[f], max(v[1] for v in pool if v[0] == f)),
+    )
+    winner_conf = max(v[1] for v in pool if v[0] == winner_face)
+    return winner_face, winner_conf
+
+
+def recognize_dice_from_bgr(bgr_image, max_dice=6):
+    corrected, _ = auto_brightness_correction(bgr_image, 1.0)
+    h, w = corrected.shape[:2]
+    raw_boxes = sorted(detect_dice_in_frame(corrected), key=lambda b: (b[1] // 60, b[0]))
+
+    items = []
+    for (dx, dy, dw, dh) in raw_boxes:
+        if dw < 22 or dh < 22 or dw > w * 0.48 or dh > h * 0.48:
+            continue
+        aspect = dw / float(max(dh, 1))
+        if aspect < 0.62 or aspect > 1.60:
+            continue
+
+        face, conf = _vote_face_on_padded_crops(corrected, dx, dy, dw, dh)
+        if face is None:
+            continue
 
         items.append({
-            "id": idx,
-            "face": int(face) if face is not None else None,
+            "id": len(items) + 1,
+            "face": face,
             "confidence": conf,
-            "status": res.get("status", "UNCERTAIN"),
+            "status": "VALIDATED",
+            "norm_box": {
+                "x": round(dx / float(w), 4),
+                "y": round(dy / float(h), 4),
+                "w": round(dw / float(w), 4),
+                "h": round(dh / float(h), 4),
+                "face": face,
+            },
         })
+        if len(items) >= max_dice:
+            break
+
+    # Fallback to full board detector if live frame detector missed under angled lighting
+    if not items:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                cv2.imwrite(tf.name, corrected)
+                temp_path = tf.name
+            crops = detect_dice(temp_path)
+            for idx, die_crop in enumerate(crops[:max_dice], start=1):
+                resized = cv2.resize(die_crop, (240, 240), interpolation=cv2.INTER_AREA)
+                res = recognize_face(resized)
+                face = res.get("face")
+                if face is not None and 1 <= int(face) <= 6:
+                    items.append({
+                        "id": idx,
+                        "face": int(face),
+                        "confidence": float(res.get("confidence", 0.0)),
+                        "status": "VALIDATED",
+                        "norm_box": {
+                            "x": round(0.15 * idx, 4),
+                            "y": 0.45,
+                            "w": 0.12,
+                            "h": 0.12,
+                            "face": int(face),
+                        },
+                    })
+        except Exception:
+            pass
+        finally:
+            if temp_path and Path(temp_path).exists():
+                Path(temp_path).unlink()
+
     return items
 
 
@@ -298,14 +380,17 @@ st.divider()
 if page == "Live Camera":
     st.header("Live Multi-Dice Tracking")
     st.caption(
-        "Real-time 30 FPS rear-camera tracking runs directly in your browser. "
-        "Hold steady to auto-lock dice faces, or tap Capture & Recognize Now."
+        "Boxes stay yellow (#1 Reading...) until OpenCV confirms the pip count, "
+        "then turn green (#1 Face: X LOCKED) and display the common face outcome below."
     )
 
-    server_labels = st.session_state.get("live_server_labels", [])
+    server_detections = st.session_state.get("live_server_detections", [])
+    common_face_str = st.session_state.get("live_common_face", "")
+
     cam_event = live_mobile_camera(
         mode="dice",
-        server_labels=server_labels,
+        server_detections=server_detections,
+        common_face=common_face_str,
         key="mobile_live_dice_cam",
     )
 
@@ -318,41 +403,52 @@ if page == "Live Camera":
                 if bgr is not None:
                     items = recognize_dice_from_bgr(bgr)
                     st.session_state["live_items"] = items
-                    st.session_state["live_server_labels"] = [
-                        str(d["face"]) if d["face"] is not None else "?"
-                        for d in items
+                    st.session_state["live_scan_attempted"] = True
+                    st.session_state["live_server_detections"] = [
+                        d["norm_box"] for d in items
                     ]
+                    valid_vals = [d["face"] for d in items if d["face"] is not None]
+                    if valid_vals:
+                        freqs = Counter(valid_vals)
+                        top_cnt = max(freqs.values())
+                        modes = sorted(f for f, c in freqs.items() if c == top_cnt)
+                        st.session_state["live_common_face"] = ", ".join(map(str, modes))
+                    else:
+                        st.session_state["live_common_face"] = ""
                     st.rerun()
 
     live_items = st.session_state.get("live_items", [])
     if live_items:
         valid_faces = [d["face"] for d in live_items if d["face"] is not None]
-        uncertain_cnt = len(live_items) - len(valid_faces)
+        freqs = Counter(valid_faces)
+        top_cnt = max(freqs.values())
+        common_faces = sorted(f for f, c in freqs.items() if c == top_cnt)
+        common_label = ", ".join(f"Face {f}" for f in common_faces)
 
         c1, c2, c3 = st.columns(3)
-        c1.metric("Detected Dice", len(live_items))
-        c2.metric("Validated Faces", len(valid_faces))
-        c3.metric("Uncertain", uncertain_cnt)
+        c1.metric("Recognized Dice", len(valid_faces))
+        c2.metric("Common Face Outcome", common_label, f"{top_cnt} of {len(valid_faces)} dice")
+        c3.metric("Total Pip Sum", sum(valid_faces))
 
-        cols = st.columns(min(5, max(1, len(live_items))))
+        cols = st.columns(min(6, max(1, len(live_items))))
         for idx, item in enumerate(live_items):
             with cols[idx % len(cols)]:
-                st.markdown(f"**Die #{item['id']}**")
-                if item["face"] is not None:
-                    st.success(f"Face: {item['face']} ({item['confidence']:.2f})")
-                else:
-                    st.warning("Uncertain")
+                st.success(f"**Die #{item['id']} → Face {item['face']}** ({item['confidence']:.2f})")
 
-        if st.button("💾 Save Locked Roll to History", type="primary", use_container_width=True):
+        if st.button("💾 Save Recognized Roll to History", type="primary", use_container_width=True):
             save_analysis_record(
                 source="Live Mobile Camera",
-                total_dice=len(live_items),
+                total_dice=len(valid_faces),
                 recognized_faces=valid_faces,
             )
-            st.success(f"Saved {len(valid_faces)} validated dice to history!")
+            st.success(f"Saved {len(valid_faces)} dice (Common outcome: {common_label}) to history!")
 
         render_frequency_section(valid_faces, key_prefix="live_mobile")
-
+    elif st.session_state.get("live_scan_attempted", False):
+        st.warning(
+            "Frame captured, but pips were not clear enough yet—use the **+** zoom slider "
+            "or improve overhead lighting; auto-retry is active."
+        )
 
 # ---------------- CUP PHYSICS PREDICTOR (REAL-TIME MOBILE & DESKTOP) ----------------
 

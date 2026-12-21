@@ -155,7 +155,9 @@
     // Per-die temporal tracker state
     let trackedDice = [];
     let nextDieId = 1;
+    let lastSendTimestamp = 0;
     let serverDetections = []; // [{x, y, w, h, face}] normalized 0..1
+    let commonFaceText = "";
 
     // Cup live tracker state
     let cupStage = "IDLE";
@@ -220,8 +222,8 @@
     }
 
     function drawZoomedVideo(targetCtx, targetW, targetH) {
-      const vw = video.videoWidth || 640;
-      const vh = video.videoHeight || 480;
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
       const cropFactor = getDigitalCropFactor();
       const sw = vw / cropFactor;
       const sh = vh / cropFactor;
@@ -239,8 +241,8 @@
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 640 },
-            height: { ideal: 480 }
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
           },
           audio: false
         });
@@ -255,8 +257,8 @@
         }
         video.srcObject = stream;
         await video.play();
-        canvas.width = video.videoWidth || 640;
-        canvas.height = video.videoHeight || 480;
+        canvas.width = Math.min(960, video.videoWidth || 960);
+        canvas.height = Math.round((video.videoHeight || 720) * (canvas.width / (video.videoWidth || 1280)));
         offscreen.width = 320;
         offscreen.height = Math.round((canvas.height / canvas.width) * 320) || 240;
         await setZoom(zoomLevel);
@@ -268,13 +270,25 @@
       }
     }
 
-    function captureSnapshotBase64(targetWidth = 480, quality = 0.85) {
+    function captureSnapshotBase64(targetWidth = 960, quality = 0.92) {
       const snap = document.createElement("canvas");
-      const scale = targetWidth / canvas.width;
-      snap.width = targetWidth;
-      snap.height = Math.round(canvas.height * scale);
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const w = Math.min(targetWidth, vw);
+      snap.width = w;
+      snap.height = Math.round(vh * (w / vw));
       drawZoomedVideo(snap.getContext("2d"), snap.width, snap.height);
       return snap.toDataURL("image/jpeg", quality).split(",")[1];
+    }
+
+    function sendDiceFrameToServer(nowMs) {
+      lastSendTimestamp = nowMs;
+      setComponentValue({
+        event_id: Date.now() + "-" + Math.random(),
+        action: "dice_frame",
+        b64: captureSnapshotBase64(960, 0.92)
+      });
+      statusBar.textContent = "Reading dice pips with OpenCV...";
     }
 
     function renderToolbar() {
@@ -285,18 +299,15 @@
           <button id="btnFlipCam">🔁 Flip Lens</button>
         `;
         document.getElementById("btnScanDice").onclick = () => {
-          setComponentValue({
-            event_id: Date.now() + "-" + Math.random(),
-            action: "dice_frame",
-            b64: captureSnapshotBase64(480, 0.88)
-          });
-          statusBar.textContent = "Verifying locked dice with OpenCV...";
+          sendDiceFrameToServer(performance.now());
         };
         document.getElementById("btnResetDice").onclick = () => {
           trackedDice = [];
           nextDieId = 1;
           serverDetections = [];
-          statusBar.textContent = "Tracking lock reset.";
+          commonFaceText = "";
+          lastSendTimestamp = 0;
+          statusBar.textContent = "Tracking reset. Point at dice.";
         };
         document.getElementById("btnFlipCam").onclick = () => {
           facingMode = facingMode === "environment" ? "user" : "environment";
@@ -316,7 +327,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_initial_dice",
-            b64: captureSnapshotBase64(480, 0.88)
+            b64: captureSnapshotBase64(960, 0.92)
           });
           statusBar.textContent = "Scanned starting dice before covering with cup.";
         };
@@ -359,7 +370,7 @@
           setComponentValue({
             event_id: Date.now() + "-" + Math.random(),
             action: "cup_verify_lift",
-            b64: captureSnapshotBase64(480, 0.88)
+            b64: captureSnapshotBase64(960, 0.92)
           });
           statusBar.textContent = "Captured final lifted dice for verification.";
         };
@@ -371,15 +382,15 @@
       setFrameHeight();
     }
 
-    // ---- Accurate Die Candidate Detector (Rejects Plain White Squares & Glare) ----
+    // ---- Die Candidate Detector (Supports White, Ivory & Colored Dice; Rejects Blank Squares) ----
     function detectVerifiedDiceCandidates(w, h) {
       drawZoomedVideo(offCtx, w, h);
       const data = offCtx.getImageData(0, 0, w, h).data;
 
-      // 1. Compute adaptive scene luminance threshold
+      // Compute scene luminance mean & std
       let lumSum = 0, lumSqSum = 0, samples = 0;
-      for (let y = 0; y < h; y += 8) {
-        for (let x = 0; x < w; x += 8) {
+      for (let y = 0; y < h; y += 6) {
+        for (let x = 0; x < w; x += 6) {
           const i = (y * w + x) * 4;
           const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
           lumSum += l;
@@ -389,9 +400,8 @@
       }
       const meanLum = lumSum / Math.max(samples, 1);
       const stdLum = Math.sqrt(Math.max(0, lumSqSum / Math.max(samples, 1) - meanLum * meanLum));
-      const adaptiveThresh = Math.min(225, Math.max(155, meanLum + 0.85 * stdLum));
+      const brightThresh = Math.min(215, Math.max(135, meanLum + 0.65 * stdLum));
 
-      // 2. Find low-saturation bright cells on an 8px grid
       const cell = 8;
       const cols = Math.floor(w / cell);
       const rows = Math.floor(h / cell);
@@ -402,16 +412,15 @@
           const px = (r * cell + 4) * w + (c * cell + 4);
           const idx = px * 4;
           const R = data[idx], G = data[idx + 1], B = data[idx + 2];
-          const maxC = Math.max(R, G, B);
-          const minC = Math.min(R, G, B);
           const lum = 0.299 * R + 0.587 * G + 0.114 * B;
-          if (lum > adaptiveThresh && (maxC - minC) < 68) {
+          const sat = Math.max(R, G, B) - Math.min(R, G, B);
+          // Match bright low-saturation dice OR vivid colored dice
+          if ((lum > brightThresh && sat < 85) || (sat > 95 && lum > 75)) {
             active.push({ c, r });
           }
         }
       }
 
-      // 3. Connected-component clustering
       const visited = new Set();
       const candidates = [];
 
@@ -443,53 +452,40 @@
         const aspect = bw / Math.max(bh, 1);
         const fillRatio = count / Math.max(gridW * gridH, 1);
 
-        // Reject non-square shapes, tiny noise, or huge white surfaces
-        if (bw < 18 || bh < 18 || bw > w * 0.42 || bh > h * 0.42) continue;
-        if (aspect < 0.68 || aspect > 1.48 || fillRatio < 0.55) continue;
+        if (bw < 16 || bh < 16 || bw > w * 0.45 || bh > h * 0.45) continue;
+        if (aspect < 0.65 || aspect > 1.52 || fillRatio < 0.52) continue;
 
         const bx = Math.max(0, minC * cell - 4);
         const by = Math.max(0, minR * cell - 4);
         const fbw = Math.min(w - bx, bw + 8);
         const fbh = Math.min(h - by, bh + 8);
 
-        // 4. Verify internal dark pips (rejects blank white squares/paper/glare)
-        const inX1 = Math.floor(bx + fbw * 0.16);
-        const inY1 = Math.floor(by + fbh * 0.16);
-        const inX2 = Math.floor(bx + fbw * 0.84);
-        const inY2 = Math.floor(by + fbh * 0.84);
+        // Verify internal pip contrast (rejects blank squares/paper/glare)
+        const inX1 = Math.floor(bx + fbw * 0.15);
+        const inY1 = Math.floor(by + fbh * 0.15);
+        const inX2 = Math.floor(bx + fbw * 0.85);
+        const inY2 = Math.floor(by + fbh * 0.85);
 
-        let maxFaceLum = 0;
+        let minIn = 255, maxIn = 0;
         const innerLums = [];
         for (let y = inY1; y < inY2; y += 2) {
           for (let x = inX1; x < inX2; x += 2) {
             const i = (y * w + x) * 4;
             const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
             innerLums.push(l);
-            if (l > maxFaceLum) maxFaceLum = l;
+            if (l < minIn) minIn = l;
+            if (l > maxIn) maxIn = l;
           }
         }
-        if (innerLums.length < 12) continue;
+        if (innerLums.length < 10 || (maxIn - minIn) < 38) continue;
 
-        let pipPixels = 0;
-        const pipCutoff = maxFaceLum - 48;
+        const midCutoff = minIn + (maxIn - minIn) * 0.45;
+        let darkCount = 0;
         for (let k = 0; k < innerLums.length; k++) {
-          if (innerLums[k] < pipCutoff) pipPixels++;
+          if (innerLums[k] < midCutoff) darkCount++;
         }
-        const pipRatio = pipPixels / innerLums.length;
-        if (pipPixels < 2 || pipRatio < 0.015 || pipRatio > 0.46) continue;
-
-        // 5. Verify darker surrounding border (rejects bright glare on white tables)
-        let borderLumSum = 0, borderCount = 0;
-        const pad = 4;
-        for (let x = Math.max(0, bx - pad); x < Math.min(w, bx + fbw + pad); x += 4) {
-          for (const y of [Math.max(0, by - pad), Math.min(h - 1, by + fbh + pad)]) {
-            const i = (y * w + x) * 4;
-            borderLumSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-            borderCount++;
-          }
-        }
-        const avgBorderLum = borderLumSum / Math.max(borderCount, 1);
-        if (avgBorderLum > maxFaceLum - 22) continue;
+        const darkRatio = darkCount / innerLums.length;
+        if (darkRatio < 0.02 || darkRatio > 0.55) continue;
 
         candidates.push({ x: bx, y: by, w: fbw, h: fbh });
       }
@@ -497,17 +493,15 @@
       return candidates.slice(0, 6);
     }
 
-    // ---- Per-Die Temporal Smoothing & Locking ----
     function updateTrackedDice(candidates) {
       const usedCandidates = new Set();
 
-      // Match existing tracks to nearest candidate
       for (const track of trackedDice) {
         let bestIdx = -1;
         let bestDist = Infinity;
         const tCx = track.x + track.w / 2;
         const tCy = track.y + track.h / 2;
-        const maxMatchDist = Math.max(22, track.w * 0.65);
+        const maxMatchDist = Math.max(24, track.w * 0.7);
 
         candidates.forEach((cand, idx) => {
           if (usedCandidates.has(idx)) return;
@@ -524,9 +518,7 @@
           usedCandidates.add(bestIdx);
           const cand = candidates[bestIdx];
           const shift = Math.hypot(cand.x - track.x, cand.y - track.y);
-
-          // Strong damping when stationary so bounding box stays rock-solid
-          const alpha = shift < 2.5 ? 0.12 : 0.42;
+          const alpha = shift < 2.5 ? 0.14 : 0.45;
           track.x = track.x * (1 - alpha) + cand.x * alpha;
           track.y = track.y * (1 - alpha) + cand.y * alpha;
           track.w = track.w * (1 - alpha) + cand.w * alpha;
@@ -534,11 +526,10 @@
           track.hits++;
           track.misses = 0;
 
-          if (shift < 2.2) {
+          if (shift < 2.5) {
             track.stableFrames++;
-          } else if (shift > 5.5) {
+          } else if (shift > 6.0) {
             track.stableFrames = 0;
-            track.sentToServer = false;
             track.face = null;
           }
         } else {
@@ -546,10 +537,8 @@
         }
       }
 
-      // Remove tracks lost for > 10 frames
       trackedDice = trackedDice.filter(t => t.misses <= 10);
 
-      // Spawn new tracks for unmatched candidates
       candidates.forEach((cand, idx) => {
         if (!usedCandidates.has(idx)) {
           trackedDice.push({
@@ -561,7 +550,6 @@
             hits: 1,
             misses: 0,
             stableFrames: 0,
-            sentToServer: false,
             face: null
           });
         }
@@ -607,27 +595,14 @@
           const candidates = detectVerifiedDiceCandidates(ow, oh);
           updateTrackedDice(candidates);
 
-          // Only show persistent confirmed dice (hits >= 6)
-          const activeDice = trackedDice.filter(t => t.hits >= 6);
+          const activeDice = trackedDice.filter(t => t.hits >= 5);
 
-          // Trigger OpenCV recognition once all visible dice stabilize
-          const readyToRecognize = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 14);
-          const anyUnsent = activeDice.some(t => !t.sentToServer);
-          if (readyToRecognize && anyUnsent) {
-            activeDice.forEach(t => { t.sentToServer = true; });
-            setComponentValue({
-              event_id: Date.now() + "-" + Math.random(),
-              action: "dice_frame",
-              b64: captureSnapshotBase64(480, 0.88)
-            });
-          }
-
-          // Match server-verified OpenCV boxes to tracked dice
+          // Sync server-verified OpenCV boxes and faces onto tracked dice
           if (serverDetections.length > 0) {
             for (const track of activeDice) {
               const nx = (track.x + track.w / 2) / ow;
               const ny = (track.y + track.h / 2) / oh;
-              let bestSrv = null, bestD = 0.12;
+              let bestSrv = null, bestD = 0.18;
               for (const sd of serverDetections) {
                 const d = Math.hypot((sd.x + sd.w / 2) - nx, (sd.y + sd.h / 2) - ny);
                 if (d < bestD) {
@@ -635,32 +610,50 @@
                   bestSrv = sd;
                 }
               }
-              if (bestSrv) track.face = bestSrv.face;
+              if (bestSrv && bestSrv.face !== null) {
+                track.face = bestSrv.face;
+              }
+            }
+            // Fallback positional mapping if box center shifted slightly
+            if (activeDice.length === serverDetections.length && activeDice.every(t => t.face === null)) {
+              const sortedTracks = [...activeDice].sort((a, b) => a.x - b.x);
+              const sortedSrv = [...serverDetections].sort((a, b) => a.x - b.x);
+              sortedTracks.forEach((t, i) => {
+                if (sortedSrv[i].face !== null) t.face = sortedSrv[i].face;
+              });
             }
           }
 
+          // Auto-send to OpenCV once dice stabilize, and retry every 1.4s until faces are read
+          const allSteady = activeDice.length > 0 && activeDice.every(t => t.stableFrames >= 12);
+          const needsFace = activeDice.some(t => t.face === null);
+          if (allSteady && needsFace && (now - lastSendTimestamp > 1400)) {
+            sendDiceFrameToServer(now);
+          }
+
           activeDice.forEach((t, idx) => {
-            const locked = t.stableFrames >= 14;
-            ctx.strokeStyle = locked ? "#00ff66" : "#ffcc00";
+            const hasVerifiedFace = t.face !== null;
+            ctx.strokeStyle = hasVerifiedFace ? "#00ff66" : "#ffcc00";
             ctx.lineWidth = 3;
             ctx.strokeRect(t.x * sx, t.y * sy, t.w * sx, t.h * sy);
 
-            ctx.fillStyle = locked ? "#00ff66" : "#ffcc00";
-            ctx.font = "bold 15px sans-serif";
-            const tag = t.face !== null
-              ? `#${idx + 1} Face:${t.face} LOCKED`
-              : (locked ? `#${idx + 1} LOCKED` : `#${idx + 1} Stabilizing`);
-            ctx.fillText(tag, t.x * sx, Math.max(20, t.y * sy - 6));
+            ctx.fillStyle = hasVerifiedFace ? "#00ff66" : "#ffcc00";
+            ctx.font = "bold 16px sans-serif";
+            const tag = hasVerifiedFace
+              ? `#${idx + 1} Face: ${t.face} LOCKED`
+              : (t.stableFrames >= 12 ? `#${idx + 1} Reading...` : `#${idx + 1} Stabilizing`);
+            ctx.fillText(tag, t.x * sx, Math.max(22, t.y * sy - 6));
           });
 
-          ctx.fillStyle = "rgba(0,0,0,0.58)";
-          ctx.fillRect(8, 8, 285, 52);
+          ctx.fillStyle = "rgba(0,0,0,0.62)";
+          ctx.fillRect(8, 8, 315, 54);
           ctx.fillStyle = "#00ffff";
           ctx.font = "bold 14px sans-serif";
-          ctx.fillText(`Verified Dice: ${activeDice.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
+          const lockedCnt = activeDice.filter(t => t.face !== null).length;
+          ctx.fillText(`Dice: ${activeDice.length} | Verified: ${lockedCnt} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
           ctx.fillStyle = "#00ff66";
-          const lockedCount = activeDice.filter(t => t.stableFrames >= 14).length;
-          ctx.fillText(`Stream: ${fps.toFixed(1)} FPS | Locked: ${lockedCount}/${activeDice.length}`, 16, 48);
+          const modeLabel = commonFaceText ? `Common Face: ${commonFaceText}` : `Stream: ${fps.toFixed(1)} FPS`;
+          ctx.fillText(modeLabel, 16, 48);
 
         } else {
           const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
@@ -731,6 +724,9 @@
       focalLengthPx = args.focal_length_px || 500.0;
       if (Array.isArray(args.server_detections)) {
         serverDetections = args.server_detections;
+      }
+      if (typeof args.common_face === "string") {
+        commonFaceText = args.common_face;
       }
       if (nextMode !== appMode) {
         appMode = nextMode;
