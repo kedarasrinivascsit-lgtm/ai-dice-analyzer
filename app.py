@@ -24,6 +24,7 @@ st.markdown(
     <style>
       .stApp { background-color: #070b12; color: #e6edf3; }
       .block-container { padding-top: 0.9rem; padding-bottom: 2rem; max-width: 1080px; }
+      iframe { min-height: 490px !important; width: 100% !important; border: none !important; }
       .group-card {
         background: #0d131f;
         border-left: 4px solid #00ff88;
@@ -92,6 +93,8 @@ if "roll_history" not in st.session_state:
 def decode_b64_to_bgr(b64_str):
     if not b64_str:
         return None
+    if "," in b64_str:
+        b64_str = b64_str.split(",", 1)[1]
     raw = base64.b64decode(b64_str)
     arr = np.frombuffer(raw, dtype=np.uint8)
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -123,10 +126,9 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
     h, w = bgr_frame.shape[:2]
     raw_boxes = detect_dice_in_frame(bgr_frame)
 
-    # Filter candidate boxes through die-face verifier so clutter never spawns fake IDs
     verified_boxes = []
-    box_results = {}
-    for idx, (bx, by, bw, bh) in enumerate(raw_boxes):
+    cached_results = {}
+    for bx, by, bw, bh in raw_boxes:
         x1, y1 = max(0, bx), max(0, by)
         x2, y2 = min(w, bx + bw), min(h, by + bh)
         if x2 - x1 < 14 or y2 - y1 < 14:
@@ -136,24 +138,26 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
         if res["status"] == "VALIDATED" and res["face"] is not None:
             box_tuple = (bx, by, bw, bh)
             verified_boxes.append(box_tuple)
-            box_results[box_tuple] = res
+            cached_results[box_tuple] = res
 
     tracker.update(verified_boxes, scene_occluded=scene_occluded)
 
     for tid, tinfo in list(tracker.tracks.items()):
         if tinfo["missing"] > 0 or tinfo.get("occluded"):
             continue
-        bx, by, bw, bh = tinfo["box"]
-        x1, y1 = max(0, bx), max(0, by)
-        x2, y2 = min(w, bx + bw), min(h, by + bh)
-        if x2 - x1 < 14 or y2 - y1 < 14:
-            continue
+        tbox = tinfo["box"]
+        res = cached_results.get(tbox)
+        if res is None:
+            bx, by, bw, bh = tbox
+            x1, y1 = max(0, bx), max(0, by)
+            x2, y2 = min(w, bx + bw), min(h, by + bh)
+            if x2 - x1 < 14 or y2 - y1 < 14:
+                continue
+            res = recognize_face(bgr_frame[y1:y2, x1:x2])
 
-        crop = bgr_frame[y1:y2, x1:x2]
-        res = recognize_face(crop)
         tracker.record_face(tid, res["face"], res["confidence"])
 
-        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.60:
+        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.58:
             tinfo["locked_face"] = int(res["face"])
             tinfo["confidence"] = round(float(res["confidence"]), 3)
             tinfo["status"] = "VERIFIED"

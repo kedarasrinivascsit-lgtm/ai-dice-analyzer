@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 
-def _non_max_suppression(boxes, scores, iou_thresh=0.30):
+def _non_max_suppression(boxes, scores, iou_thresh=0.28):
     if not boxes:
         return []
     b = np.array(boxes, dtype=np.float32)
@@ -12,7 +12,6 @@ def _non_max_suppression(boxes, scores, iou_thresh=0.30):
     cx, cy = b[:, 0] + b[:, 2] * 0.5, b[:, 1] + b[:, 3] * 0.5
     areas = b[:, 2] * b[:, 3]
 
-    # Drop any oversized merged super-box that wraps 2+ smaller valid die boxes
     valid_mask = np.ones(len(boxes), dtype=bool)
     for i in range(len(boxes)):
         ix1 = np.maximum(x1[i], x1)
@@ -21,8 +20,7 @@ def _non_max_suppression(boxes, scores, iou_thresh=0.30):
         iy2 = np.minimum(y2[i], y2)
         inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
         child_cov = inter / np.maximum(areas, 1.0)
-        contained_children = np.sum((child_cov > 0.72) & (areas < areas[i] * 0.65))
-        if contained_children >= 2:
+        if np.sum((child_cov > 0.70) & (areas < areas[i] * 0.65)) >= 2:
             valid_mask[i] = False
 
     keep_indices = np.where(valid_mask)[0]
@@ -52,10 +50,10 @@ def _non_max_suppression(boxes, scores, iou_thresh=0.30):
         contain = inter / np.maximum(np.minimum(areas[i], areas[rest]), 1.0)
 
         center_dist = np.hypot(cx[i] - cx[rest], cy[i] - cy[rest])
-        min_span = np.minimum(np.maximum(b[i, 2], b[i, 3]), np.maximum(b[rest, 2], b[rest, 3]))
-        same_center = center_dist < (0.42 * min_span)
+        max_span = np.maximum(np.maximum(b[i, 2], b[i, 3]), np.maximum(b[rest, 2], b[rest, 3]))
+        same_center = center_dist < (0.50 * max_span)
 
-        order = rest[(iou <= iou_thresh) & (contain <= 0.48) & (~same_center)]
+        order = rest[(iou <= iou_thresh) & (contain <= 0.45) & (~same_center)]
 
     return keep
 
@@ -63,25 +61,24 @@ def _non_max_suppression(boxes, scores, iou_thresh=0.30):
 def detect_dice_in_frame(frame_bgr, max_candidates=60):
     """
     Phase 1 & 2 Multi-Dice Detector:
-    Detects white, black, blue, and colored dice via luminance + HSV masks,
-    filtering out circular coins, non-square rectangles, background inversions,
-    hands, and cup rims.
+    Detects white, black, blue, and colored dice via luminance + HSV masks
+    with rotated minAreaRect squareness and rectangularity checks.
     """
     if frame_bgr is None or frame_bgr.size == 0:
         return []
 
     fh, fw = frame_bgr.shape[:2]
     frame_area = float(fh * fw)
-    min_area = max(400.0, frame_area * 0.0018)
-    max_area = frame_area * 0.20
+    min_area = max(360.0, frame_area * 0.0016)
+    max_area = frame_area * 0.22
 
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(blurred)
 
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    sat_mask = cv2.inRange(hsv, np.array([0, 50, 40]), np.array([180, 255, 255]))
-    blue_mask = cv2.inRange(hsv, np.array([88, 45, 38]), np.array([142, 255, 255]))
+    sat_mask = cv2.inRange(hsv, np.array([0, 48, 38]), np.array([180, 255, 255]))
+    blue_mask = cv2.inRange(hsv, np.array([86, 40, 35]), np.array([144, 255, 255]))
 
     _, otsu_light = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, otsu_dark = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -100,7 +97,7 @@ def detect_dice_in_frame(frame_bgr, max_candidates=60):
     candidate_scores = []
 
     for m in raw_masks:
-        if float(np.mean(m > 0)) > 0.60:
+        if float(np.mean(m > 0)) > 0.58:
             continue
 
         cleaned = cv2.morphologyEx(m, cv2.MORPH_OPEN, k_open)
@@ -118,19 +115,22 @@ def detect_dice_in_frame(frame_bgr, max_candidates=60):
             if solidity < 0.86:
                 continue
 
-            x, y, w, h = cv2.boundingRect(cnt)
-            if w < 22 or h < 22:
+            (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+            if rw < 20 or rh < 20:
+                continue
+            rot_aspect = rw / float(max(rh, 1.0))
+            if not (0.72 <= rot_aspect <= 1.38):
+                continue
+            rectangularity = area / max(float(rw * rh), 1.0)
+            if rectangularity < 0.82:
                 continue
 
-            aspect = w / float(max(h, 1))
-            if not (0.68 <= aspect <= 1.48):
+            x, y, w, h = cv2.boundingRect(cnt)
+            if x <= 1 and y <= 1 and (w >= fw * 0.90 or h >= fh * 0.90):
                 continue
 
             roi_gray = gray[y : y + h, x : x + w]
-            if roi_gray.size == 0 or float(np.std(roi_gray)) < 16.0:
-                continue
-
-            if x <= 1 and y <= 1 and (w >= fw * 0.90 or h >= fh * 0.90):
+            if roi_gray.size == 0 or float(np.std(roi_gray)) < 15.0:
                 continue
 
             pad_x = max(2, int(w * 0.05))
@@ -140,10 +140,13 @@ def detect_dice_in_frame(frame_bgr, max_candidates=60):
             bw = min(fw - bx, w + 2 * pad_x)
             bh = min(fh - by, h + 2 * pad_y)
 
-            squareness = 1.0 - abs(1.0 - min(aspect, 1.0 / aspect))
-            score = 0.55 * solidity + 0.45 * squareness
+            rot_squareness = 1.0 - abs(1.0 - min(rot_aspect, 1.0 / rot_aspect))
+            score = 0.45 * solidity + 0.35 * rectangularity + 0.20 * rot_squareness
             candidate_boxes.append((bx, by, bw, bh))
             candidate_scores.append(score)
 
-    merged = _non_max_suppression(candidate_boxes, candidate_scores, iou_thresh=0.30)
+    merged = _non_max_suppression(candidate_boxes, candidate_scores, iou_thresh=0.28)
     return merged[:max_candidates]
+
+
+detect_dice = detect_dice_in_frame
