@@ -297,30 +297,41 @@ def verify_and_classify_die(crop_bgr, min_die_prob=0.45):
         return False, None, 0.0
 
     h, w = crop_bgr.shape[:2]
-    crops_to_try = [crop_bgr]
+
+    # Pass 1: Evaluate full die crop and slight bevel-inset crop first (preserves all 6 pips)
+    primary_crops = [crop_bgr]
     if h >= 30 and w >= 26:
-        # Upper 74% crop trims lower side wall when camera is at a 35-60 deg angle
-        crops_to_try.append(crop_bgr[: int(h * 0.74), :])
-        # Center-inset 84% crop trims rounded bevel corners
-        ix, iy = max(2, int(w * 0.08)), max(2, int(h * 0.08))
-        crops_to_try.append(crop_bgr[iy : h - iy, ix : w - ix])
+        ix, iy = max(2, int(w * 0.06)), max(2, int(h * 0.06))
+        primary_crops.append(crop_bgr[iy : h - iy, ix : w - ix])
 
     best_result = (False, None, 0.0)
-
-    for sub_crop in crops_to_try:
+    for sub_crop in primary_crops:
         rect = rectify_top_face(sub_crop)
         if rect is None:
             continue
-
         pips = extract_rectified_pips(rect)
         face_val, align_score, snap_err = match_canonical_3x3_grid(pips)
         if face_val is None:
             continue
-
         die_prob = _score_die_face_body(rect, pips, snap_err)
         if die_prob >= min_die_prob:
             final_conf = round(0.55 * die_prob + 0.45 * align_score, 3)
             if final_conf > best_result[2]:
                 best_result = (True, int(face_val), final_conf)
+
+    if best_result[0]:
+        return best_result
+
+    # Pass 2 (Fallback only if side wall corrupted full crop): trim lower side wall
+    if h >= 30 and w >= 26:
+        rect = rectify_top_face(crop_bgr[: int(h * 0.74), :])
+        if rect is not None:
+            pips = extract_rectified_pips(rect)
+            face_val, align_score, snap_err = match_canonical_3x3_grid(pips)
+            if face_val is not None:
+                die_prob = _score_die_face_body(rect, pips, snap_err)
+                if die_prob >= min_die_prob:
+                    final_conf = round(0.55 * die_prob + 0.45 * align_score, 3)
+                    return (True, int(face_val), final_conf)
 
     return best_result
