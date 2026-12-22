@@ -25,7 +25,8 @@ class DiceTracker:
     Multi-die tracker enforcing:
     ONE PHYSICAL DIE = ONE UNIQUE IDENTITY = ONE VERIFIED PIP RESULT
     with Hungarian data association, confidence-weighted multi-frame consensus,
-    cup/hand occlusion freezing, and common-pip grouping.
+    cup/hand occlusion freezing (preserving locked faces across occlusion and
+    restoring VERIFIED status on re-match), and common-pip grouping.
     """
 
     def __init__(
@@ -88,8 +89,6 @@ class DiceTracker:
                     t["status"] = "OCCLUDED"
                     t["face_history"].clear()
                     t["conf_history"].clear()
-                    t["locked_face"] = None
-                    t["confidence"] = 0.0
                 else:
                     t["missing"] += 1
                     if t["missing"] > self.max_missing:
@@ -154,7 +153,6 @@ class DiceTracker:
                     t["status"] = "OCCLUDED"
                     t["face_history"].clear()
                     t["conf_history"].clear()
-                    t["locked_face"] = None
                 else:
                     t["missing"] += 1
                     if t["missing"] > self.max_missing:
@@ -195,7 +193,7 @@ class DiceTracker:
         t["occluded"] = False
 
         reposition_thresh = max(28.0, max(dw, dh) * 0.65)
-        if shift > reposition_thresh or was_occluded:
+        if shift > reposition_thresh:
             t["is_moving"] = True
             t["stable_frames"] = 0
             t["face_history"].clear()
@@ -206,15 +204,17 @@ class DiceTracker:
         else:
             t["is_moving"] = False
             t["stable_frames"] += 1
+            if was_occluded and t["locked_face"] is not None:
+                t["status"] = "VERIFIED"
 
-    def record_face(self, tid, face, confidence=0.72):
+    def record_face(self, tid, face, confidence=0.80):
         if tid not in self.tracks:
             return face
 
         t = self.tracks[tid]
         if t.get("occluded"):
             t["status"] = "OCCLUDED"
-            return None
+            return t["locked_face"]
 
         if t["is_moving"]:
             t["status"] = "STABILIZING"
@@ -245,7 +245,6 @@ class DiceTracker:
         mean_conf = float(np.mean([c for f, c in zip(t["face_history"], t["conf_history"]) if f == best_face]))
         majority_ratio = agree_count / float(max(total_obs, 1))
 
-        # Require strict majority agreement across frames (or >= 0.72 single-frame confidence)
         if (agree_count >= 2 and majority_ratio >= 0.55) or (total_obs == 1 and mean_conf >= 0.72):
             t["locked_face"] = best_face
             t["confidence"] = round(mean_conf, 3)
