@@ -30,8 +30,8 @@ class DiceTracker:
 
     def __init__(
         self,
-        max_distance=110.0,
-        max_missing=16,
+        max_distance=115.0,
+        max_missing=18,
         min_stable_frames=2,
         consensus_window=9,
         **kwargs,
@@ -84,7 +84,6 @@ class DiceTracker:
             for tid in list(self.tracks.keys()):
                 t = self.tracks[tid]
                 if scene_occluded:
-                    # Freeze track identity while cup/hand covers the dice
                     t["occluded"] = True
                     t["status"] = "OCCLUDED"
                     t["face_history"].clear()
@@ -109,7 +108,6 @@ class DiceTracker:
             pred_cx = t["center"][0] + vx * 0.4
             pred_cy = t["center"][1] + vy * 0.4
             tw, th = t["box"][2], t["box"][3]
-            # Wider association gate if track was just uncovered after cup occlusion
             gate_mult = 2.2 if t.get("occluded") else 1.55
             adaptive_gate = max(self.max_distance, max(tw, th) * gate_mult)
 
@@ -179,7 +177,6 @@ class DiceTracker:
         shift = float(np.hypot(new_cx - old_cx, new_cy - old_cy))
         t["velocity"] = (new_cx - old_cx, new_cy - old_cy)
 
-        # Heavy smoothing on small hand/camera jitter; fast snap on real die movement
         alpha = 0.28 if shift < 12.0 else 0.78
         bx, by, bw, bh = t["box"]
         sm_box = (
@@ -197,8 +194,6 @@ class DiceTracker:
         was_occluded = t.get("occluded", False)
         t["occluded"] = False
 
-        # Only clear consensus history on genuine roll/reposition (>55% of die width)
-        # or right after cup occlusion lifts—never on minor handheld camera jitter
         reposition_thresh = max(28.0, max(dw, dh) * 0.65)
         if shift > reposition_thresh or was_occluded:
             t["is_moving"] = True
