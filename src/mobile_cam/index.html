@@ -279,8 +279,8 @@
           <div class="dice-cards-row" id="diceCardsRow">
             <div class="die-card">
               <div class="die-pip-badge">?</div>
-              <div class="die-card-meta">Scanning</div>
-              <div class="die-card-sub">Place dice in view</div>
+              <div class="die-card-meta">Awaiting Lock</div>
+              <div class="die-card-sub">Hold dice steady</div>
             </div>
           </div>
         </div>
@@ -328,7 +328,6 @@
     let currentStream = null;
     let zoomLevel = 1.0;
 
-    // Telemetry history storing { energy, isImpact } across 72 time bins (~6s)
     const telemetryHistory = Array.from({ length: 72 }, () => ({ energy: 0.04, isImpact: false }));
     let prevFrameGray = null;
     let prevMotionEnergy = 0.0;
@@ -338,9 +337,10 @@
     let impactSpikeCount = 0;
     let sessionStartMs = performance.now();
 
+    // High-clarity 800x600 capture buffer so small pips on mobile dice remain crisp
     const offscreen = document.createElement("canvas");
-    offscreen.width = 640;
-    offscreen.height = 480;
+    offscreen.width = 800;
+    offscreen.height = 600;
     const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
 
     const video = document.getElementById("camVideo");
@@ -351,7 +351,6 @@
     const teleCanvas = document.getElementById("telemetryCanvas");
     const teleCtx = teleCanvas.getContext("2d");
 
-    // ================= THREE.JS 1:1 ID-MAPPED & RIGID-BODY 3D TWIN =================
     const twinCanvas = document.getElementById("twinCanvas");
     const renderer = new THREE.WebGLRenderer({ canvas: twinCanvas, antialias: true, alpha: true });
     const scene = new THREE.Scene();
@@ -411,8 +410,6 @@
     scene.add(trayGroup);
 
     const twinDiceById = new Map();
-
-    // Rigid-body physics particles for cup-shake 3D simulation
     const simBodies = [
       { pos: new THREE.Vector3(-0.55, 0.30, 0.0), vel: new THREE.Vector3(0, 0, 0), angVel: new THREE.Vector3(0, 0, 0), mesh: null },
       { pos: new THREE.Vector3(0.55, 0.30, 0.0), vel: new THREE.Vector3(0, 0, 0), angVel: new THREE.Vector3(0, 0, 0), mesh: null }
@@ -591,7 +588,6 @@
           const nz = (det.y + det.h * 0.5 - 0.5) * 3.8;
           entry.mesh.position.lerp(new THREE.Vector3(nx, 0.30, nz), 0.38);
 
-          // Mirror exact physical yaw angle of the die on the tray
           const targetYaw = -((det.yaw || 0) * Math.PI) / 180.0;
           entry.mesh.rotation.set(0, targetYaw, 0);
 
@@ -627,7 +623,17 @@
       renderer.render(scene, camera);
     }
 
-    // ================= CAMERA START WITH DEVICE ENUMERATION FALLBACK =================
+    async function applyContinuousFocus(stream) {
+      try {
+        const track = stream.getVideoTracks()[0];
+        if (!track || !track.getCapabilities) return;
+        const caps = track.getCapabilities();
+        if (caps.focusMode && caps.focusMode.includes("continuous")) {
+          await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+        }
+      } catch (e) {}
+    }
+
     async function startCamera() {
       camBanner.style.display = "none";
 
@@ -644,7 +650,8 @@
       }
 
       const constraintOptions = [
-        { video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+        { video: { facingMode: { ideal: facingMode }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { ideal: facingMode }, width: { ideal: 800 }, height: { ideal: 600 } }, audio: false },
         { video: { facingMode: facingMode }, audio: false },
         { video: true, audio: false }
       ];
@@ -657,6 +664,7 @@
           video.setAttribute("playsinline", "true");
           video.muted = true;
           await video.play();
+          await applyContinuousFocus(currentStream);
           camBanner.style.display = "none";
           setFrameHeight();
           return;
@@ -678,6 +686,7 @@
           });
           video.srcObject = currentStream;
           await video.play();
+          await applyContinuousFocus(currentStream);
           camBanner.style.display = "none";
           setFrameHeight();
           return;
@@ -688,43 +697,37 @@
 
       const errName = lastErr ? lastErr.name : "CameraError";
       document.getElementById("fpsLabel").textContent = "CAM BLOCKED";
-      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-        camBannerMsg.textContent = "Camera permission denied. Allow camera access in browser site settings, then tap Start / Retry Camera.";
-      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-        camBannerMsg.textContent = "Camera is busy in another tab or app. Close it and tap Start / Retry Camera.";
-      } else {
-        camBannerMsg.textContent = `Camera unavailable (${errName}). Tap Start / Retry Camera below.`;
-      }
+      camBannerMsg.textContent = `Camera unavailable (${errName}). Allow camera permission and tap Start / Retry Camera.`;
       camBanner.style.display = "flex";
     }
 
     function analyzeFrameTelemetry() {
       if (video.readyState < 2) return { motion: 0, occlusion: 0, tiltX: 0 };
-      const vw = video.videoWidth || 640;
-      const vh = video.videoHeight || 480;
+      const vw = video.videoWidth || 800;
+      const vh = video.videoHeight || 600;
       const sw = vw / zoomLevel;
       const sh = vh / zoomLevel;
       const sx = (vw - sw) * 0.5;
       const sy = (vh - sh) * 0.5;
 
-      offCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 640, 480);
-      const small = offCtx.getImageData(0, 0, 640, 480).data;
+      offCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 800, 600);
+      const small = offCtx.getImageData(0, 0, 800, 600).data;
 
       let diffSum = 0;
       let weightedX = 0;
       let samples = 0;
       let lowSatDarkOrMetallic = 0;
-      const curr = new Uint8Array(160 * 120);
+      const curr = new Uint8Array(200 * 150);
       let p = 0;
 
-      for (let y = 0; y < 480; y += 4) {
-        for (let x = 0; x < 640; x += 4) {
-          const i = (y * 640 + x) * 4;
+      for (let y = 0; y < 600; y += 4) {
+        for (let x = 0; x < 800; x += 4) {
+          const i = (y * 800 + x) * 4;
           const r = small[i], g = small[i + 1], b = small[i + 2];
           const lum = (r + g + b) / 3;
           const maxC = Math.max(r, g, b);
           const minC = Math.min(r, g, b);
-          if (x > 120 && x < 520 && y > 80 && y < 400) {
+          if (x > 160 && x < 640 && y > 100 && y < 500) {
             if ((maxC - minC) < 22 && lum < 115) {
               lowSatDarkOrMetallic++;
             }
@@ -733,7 +736,7 @@
           if (prevFrameGray) {
             const d = Math.abs(lum - prevFrameGray[p]);
             diffSum += d;
-            weightedX += d * ((x - 320) / 320.0);
+            weightedX += d * ((x - 400) / 400.0);
             samples++;
           }
           p++;
@@ -742,7 +745,7 @@
       prevFrameGray = curr;
       const motion = samples > 0 ? Math.min(1.0, (diffSum / samples) / 28.0) : 0;
       const tiltX = diffSum > 10 ? Math.max(-1.0, Math.min(1.0, weightedX / diffSum)) : 0;
-      const centerSamples = 100 * 80;
+      const centerSamples = 120 * 100;
       const occlusion = Math.min(1.0, lowSatDarkOrMetallic / centerSamples);
       return { motion, occlusion, tiltX };
     }
@@ -865,7 +868,6 @@
       sceneOcclusionRatio = tele.occlusion;
       cupTiltDx = tele.tiltX;
 
-      // Detect discrete impact spikes (sharp acceleration delta or high collision energy)
       const isImpact = (motionEnergy - prevMotionEnergy) > 0.14 || motionEnergy > 0.36;
       if (isImpact) impactSpikeCount++;
 
@@ -883,7 +885,7 @@
       if (video.readyState >= 2 && canSend && (nowMs - lastSendMs >= 160)) {
         lastSendMs = nowMs;
         awaitingReply = true;
-        const dataUrl = offscreen.toDataURL("image/jpeg", 0.85);
+        const dataUrl = offscreen.toDataURL("image/jpeg", 0.90);
         const b64 = dataUrl.split(",")[1];
         setComponentValue({
           event_id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -907,7 +909,7 @@
         analyzeFrameTelemetry();
         awaitingReply = true;
         lastSendMs = performance.now();
-        const b64 = offscreen.toDataURL("image/jpeg", 0.88).split(",")[1];
+        const b64 = offscreen.toDataURL("image/jpeg", 0.92).split(",")[1];
         setComponentValue({
           event_id: `cap_${Date.now()}`,
           action: "capture_now",

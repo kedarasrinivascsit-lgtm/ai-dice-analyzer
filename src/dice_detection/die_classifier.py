@@ -46,10 +46,6 @@ def _order_quad_points(pts):
 
 
 def rectify_top_face(crop_bgr, return_angle=False):
-    """
-    Isolates the die top face, deskews it into a 128x128 square, and optionally
-    returns its in-plane yaw angle (degrees) for 1:1 3D Digital Twin alignment.
-    """
     if crop_bgr is None or crop_bgr.size == 0:
         return (None, 0.0) if return_angle else None
 
@@ -124,17 +120,24 @@ def _is_light_die_body(blurred_gray):
 
 
 def extract_rectified_pips(rect_bgr):
+    """
+    Extracts circular pips using multi-threshold consensus across L*a*b* lightness
+    and grayscale CLAHE, with strict inter-pip size consistency to reject glare specks.
+    """
+    lab_l = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2LAB)[:, :, 0]
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    blurred_l = cv2.GaussianBlur(lab_l, (3, 3), 0)
 
     is_light_die = _is_light_die_body(blurred)
     inv_flag = cv2.THRESH_BINARY_INV if is_light_die else cv2.THRESH_BINARY
     c1 = 6 if is_light_die else -6
     c2 = 7 if is_light_die else -7
-    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(4, 4)).apply(blurred)
+    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(4, 4)).apply(blurred_l)
 
     masks = [
         cv2.threshold(blurred, 0, 255, inv_flag + cv2.THRESH_OTSU)[1],
+        cv2.threshold(blurred_l, 0, 255, inv_flag + cv2.THRESH_OTSU)[1],
         cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, inv_flag, 35, c1),
         cv2.adaptiveThreshold(clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, inv_flag, 35, c2),
     ]
@@ -145,20 +148,20 @@ def extract_rectified_pips(rect_bgr):
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if not 8 <= area <= 760:
+            if not 12 <= area <= 720:
                 continue
             peri = cv2.arcLength(cnt, True)
             if peri <= 0:
                 continue
             circ = 4.0 * np.pi * area / (peri * peri)
-            if circ < 0.45:
+            if circ < 0.54:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            if bw < 3 or bh < 3 or not (0.42 <= bw / float(bh) <= 2.35):
+            if bw < 4 or bh < 4 or not (0.50 <= bw / float(bh) <= 2.00):
                 continue
             cx = (x + bw * 0.5) / float(RECT_SIZE)
             cy = (y + bh * 0.5) / float(RECT_SIZE)
-            if not (0.06 <= cx <= 0.94 and 0.06 <= cy <= 0.94):
+            if not (0.08 <= cx <= 0.92 and 0.08 <= cy <= 0.92):
                 continue
 
             patch = blurred[
@@ -172,7 +175,7 @@ def extract_rectified_pips(rect_bgr):
                 float(np.percentile(patch, 80 if is_light_die else 20))
                 - float(np.median(pip_core))
             )
-            if contrast < 15.0:
+            if contrast < 18.0:
                 continue
 
             matched = False
@@ -183,6 +186,7 @@ def extract_rectified_pips(rect_bgr):
                     b["cy"] = (b["cy"] + cy) * 0.5
                     b["area"] = (b["area"] + area) * 0.5
                     b["circ"] = max(b["circ"], circ)
+                    b["contrast"] = max(b["contrast"], contrast)
                     matched = True
                     break
             if not matched:
@@ -191,13 +195,16 @@ def extract_rectified_pips(rect_bgr):
                     "cy": cy,
                     "area": float(area),
                     "circ": float(circ),
+                    "contrast": float(contrast),
                     "votes": 1,
                 })
 
     confirmed = [b for b in vote_buckets if b["votes"] >= 2]
     if len(confirmed) >= 2:
-        med_area = float(np.median([p["area"] for p in confirmed]))
-        confirmed = [p for p in confirmed if 0.32 * med_area <= p["area"] <= 2.50 * med_area]
+        # Use upper-median area so a single tiny glare dot doesn't skew the pip size baseline
+        areas_sorted = sorted(p["area"] for p in confirmed)
+        ref_area = float(areas_sorted[len(areas_sorted) // 2])
+        confirmed = [p for p in confirmed if 0.45 * ref_area <= p["area"] <= 2.15 * ref_area]
 
     return confirmed
 
@@ -214,6 +221,61 @@ def _filter_top_face_pips(pips):
     return pips
 
 
+def _validate_geometric_invariants(face_val, pts):
+    """
+    Verifies structural geometry of the recognized face (1..6) so mis-snapped
+    pips (e.g., 3 pips + 1 edge speck pretending to be 4) are strictly rejected.
+    """
+    n = len(pts)
+    if face_val == 1:
+        return n == 1 and float(np.linalg.norm(pts[0] - np.array([0.50, 0.50]))) <= 0.22
+
+    if face_val == 2:
+        if n != 2:
+            return False
+        dist = float(np.linalg.norm(pts[0] - pts[1]))
+        mid = (pts[0] + pts[1]) * 0.5
+        return dist >= 0.42 and float(np.linalg.norm(mid - np.array([0.50, 0.50]))) <= 0.22
+
+    if face_val == 3:
+        if n != 3:
+            return False
+        # Sort along principal axis; middle pip must sit near the line between endpoints
+        d01 = np.linalg.norm(pts[0] - pts[1])
+        d02 = np.linalg.norm(pts[0] - pts[2])
+        d12 = np.linalg.norm(pts[1] - pts[2])
+        if d02 >= d01 and d02 >= d12:
+            a, m, b = pts[0], pts[1], pts[2]
+        elif d01 >= d02 and d01 >= d12:
+            a, m, b = pts[0], pts[2], pts[1]
+        else:
+            a, m, b = pts[1], pts[0], pts[2]
+        expected_mid = (a + b) * 0.5
+        collinear_err = float(np.linalg.norm(m - expected_mid))
+        return collinear_err <= 0.14
+
+    if face_val == 4:
+        if n != 4:
+            return False
+        center = np.mean(pts, axis=0)
+        # No pip should sit in the middle of a 4-face
+        min_center_dist = float(np.min(np.linalg.norm(pts - center, axis=1)))
+        return min_center_dist >= 0.20
+
+    if face_val == 5:
+        if n != 5:
+            return False
+        center = np.mean(pts, axis=0)
+        dists = np.linalg.norm(pts - center, axis=1)
+        # Exactly one pip at center and 4 outer corners
+        return float(np.min(dists)) <= 0.15 and float(np.sort(dists)[1]) >= 0.22
+
+    if face_val == 6:
+        return n == 6
+
+    return False
+
+
 def match_canonical_3x3_grid(pips):
     pips = _filter_top_face_pips(pips)
     n = len(pips)
@@ -224,10 +286,10 @@ def match_canonical_3x3_grid(pips):
 
     if n == 1:
         dist = float(np.linalg.norm(pts[0] - np.array([0.50, 0.50], dtype=np.float32)))
-        if dist > 0.26:
+        if dist > 0.22:
             return None, 0.0, 1.0
         circ_score = float(pips[0]["circ"])
-        align_score = float(np.clip((1.0 - dist / 0.27) * 0.6 + circ_score * 0.4, 0.0, 1.0))
+        align_score = float(np.clip((1.0 - dist / 0.24) * 0.6 + circ_score * 0.4, 0.0, 1.0))
         return 1, align_score, dist
 
     min_xy = np.min(pts, axis=0)
@@ -249,7 +311,7 @@ def match_canonical_3x3_grid(pips):
         nearest_cell = int(np.argmin(dists))
         min_dist = float(dists[nearest_cell])
 
-        if min_dist > 0.20 or nearest_cell in assigned_cells:
+        if min_dist > 0.18 or nearest_cell in assigned_cells:
             return None, 0.0, 1.0
 
         assigned_cells.add(nearest_cell)
@@ -258,9 +320,11 @@ def match_canonical_3x3_grid(pips):
     occupied = frozenset(assigned_cells)
     for face_val, valid_masks in CANONICAL_D6_MASKS.items():
         if occupied in valid_masks:
+            if not _validate_geometric_invariants(face_val, pts):
+                return None, 0.0, 1.0
             mean_err = float(np.mean(snap_errors))
             circ_score = float(np.mean([p["circ"] for p in pips]))
-            align_score = float(np.clip((1.0 - mean_err / 0.22) * 0.6 + circ_score * 0.4, 0.0, 1.0))
+            align_score = float(np.clip((1.0 - mean_err / 0.20) * 0.6 + circ_score * 0.4, 0.0, 1.0))
             return face_val, align_score, mean_err
 
     return None, 0.0, 1.0
@@ -279,19 +343,19 @@ def _score_die_face_body(rect_bgr, pips, snap_err):
     border_uniform = float(np.mean(np.abs(gray[ring_mask] - body_tone) <= 48.0))
 
     mean_circ = float(np.mean([p["circ"] for p in pips])) if pips else 0.0
-    if uniform_ratio < 0.38 or border_uniform < 0.36 or mean_circ < 0.45 or snap_err > 0.20:
+    if uniform_ratio < 0.38 or border_uniform < 0.36 or mean_circ < 0.52 or snap_err > 0.18:
         return 0.0
 
     prob = (
         0.36 * uniform_ratio
         + 0.22 * border_uniform
         + 0.24 * mean_circ
-        + 0.18 * max(0.0, 1.0 - snap_err / 0.22)
+        + 0.18 * max(0.0, 1.0 - snap_err / 0.20)
     )
     return float(np.clip(prob, 0.0, 1.0))
 
 
-def verify_and_classify_die(crop_bgr, min_die_prob=0.45):
+def verify_and_classify_die(crop_bgr, min_die_prob=0.46):
     if crop_bgr is None or crop_bgr.size == 0:
         return False, None, 0.0
 
