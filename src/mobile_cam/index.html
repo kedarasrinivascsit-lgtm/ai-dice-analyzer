@@ -23,7 +23,6 @@
       background: #070b12;
     }
 
-    /* Top 2-Column Split: Live Camera | 3D Digital Twin */
     .top-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -62,6 +61,10 @@
       color: #00ff88;
       font-weight: 700;
     }
+    .panel-header .status-warn {
+      color: #ffd60a;
+      font-weight: 700;
+    }
 
     .viewport-box {
       position: relative;
@@ -80,7 +83,6 @@
     }
     canvas#overlayCanvas { pointer-events: none; }
 
-    /* Bottom 2-Column Split: Impact Timeline | Common-Dice & Prediction Cards */
     .bottom-grid {
       display: grid;
       grid-template-columns: 1.25fr 1fr;
@@ -165,7 +167,6 @@
       color: #64748b;
     }
 
-    /* Controls Bar */
     .controls-bar {
       display: flex;
       flex-wrap: wrap;
@@ -206,7 +207,6 @@
 </head>
 <body>
   <div class="hud-shell">
-    <!-- TOP SPLIT: LIVE CAMERA + 3D DIGITAL TWIN -->
     <div class="top-grid">
       <div class="panel">
         <div class="panel-header">
@@ -222,7 +222,7 @@
       <div class="panel">
         <div class="panel-header">
           <span>3D SPATIAL TWIN</span>
-          <span class="status-ok" id="twinStatus">SYNCED • 1,800 SIMS</span>
+          <span class="status-warn" id="twinStatus">AWAITING LOCK</span>
         </div>
         <div class="viewport-box" id="twinContainer">
           <canvas id="twinCanvas"></canvas>
@@ -230,11 +230,10 @@
       </div>
     </div>
 
-    <!-- BOTTOM SPLIT: COLLISION/MOTION TIMELINE + COMMON-DICE & PREDICTION CARDS -->
     <div class="bottom-grid">
       <div class="panel">
         <div class="panel-header">
-          <span>MOTION & IMPACT TELEMETRY</span>
+          <span>MOTION &amp; IMPACT TELEMETRY</span>
           <span class="badge" id="motionStateLabel">STABLE</span>
         </div>
         <div class="timeline-body">
@@ -262,7 +261,6 @@
       </div>
     </div>
 
-    <!-- CAMERA & SIMULATION CONTROLS -->
     <div class="controls-bar">
       <button class="hud-btn accent" id="btnCapture">Capture &amp; Lock Now</button>
       <button class="hud-btn" id="btnReset">Reset Lock</button>
@@ -276,7 +274,6 @@
   </div>
 
   <script>
-    // Streamlit Component Protocol Helpers
     function sendToStreamlit(type, data) {
       window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
     }
@@ -294,13 +291,12 @@
     let currentStream = null;
     let zoomLevel = 1.0;
 
-    // Telemetry history buffer (70 samples)
-    const telemetryHistory = new Array(70).fill(0.06);
+    const telemetryHistory = new Array(70).fill(0.05);
     let prevFrameGray = null;
     let motionEnergy = 0.0;
+    let sceneOcclusionRatio = 0.0;
     let sessionStartMs = performance.now();
 
-    // Offscreen capture canvas
     const offscreen = document.createElement("canvas");
     offscreen.width = 640;
     offscreen.height = 480;
@@ -312,7 +308,7 @@
     const teleCanvas = document.getElementById("telemetryCanvas");
     const teleCtx = teleCanvas.getContext("2d");
 
-    // ================= THREE.JS 3D DIGITAL TWIN SETUP =================
+    // ================= THREE.JS 1:1 ID-MAPPED 3D DIGITAL TWIN =================
     const twinCanvas = document.getElementById("twinCanvas");
     const renderer = new THREE.WebGLRenderer({ canvas: twinCanvas, antialias: true, alpha: true });
     const scene = new THREE.Scene();
@@ -322,22 +318,16 @@
     camera.position.set(0, 5.2, 6.2);
     camera.lookAt(0, 0.5, 0);
 
-    // Ambient & Rim Lighting
     scene.add(new THREE.AmbientLight(0x88b4ff, 0.85));
     const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
     dirLight.position.set(4, 9, 5);
     scene.add(dirLight);
 
-    // Wireframe Tray & Translucent Cup Dome (Matching Reference Twin Visual)
     const trayGroup = new THREE.Group();
-    const baseRingGeo = new THREE.CylinderGeometry(2.55, 2.65, 0.35, 48, 1, true);
-    const baseRingMat = new THREE.MeshPhongMaterial({
-      color: 0x0ea5e9,
-      transparent: true,
-      opacity: 0.25,
-      side: THREE.DoubleSide
-    });
-    const baseRing = new THREE.Mesh(baseRingGeo, baseRingMat);
+    const baseRing = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.55, 2.65, 0.35, 48, 1, true),
+      new THREE.MeshPhongMaterial({ color: 0x0ea5e9, transparent: true, opacity: 0.25, side: THREE.DoubleSide })
+    );
     baseRing.position.y = 0.18;
     trayGroup.add(baseRing);
 
@@ -348,7 +338,6 @@
     baseEdges.position.y = 0.18;
     trayGroup.add(baseEdges);
 
-    // Floor grid disc
     const floorDisc = new THREE.Mesh(
       new THREE.CircleGeometry(2.55, 48),
       new THREE.MeshBasicMaterial({ color: 0x0c192e, transparent: true, opacity: 0.7 })
@@ -357,7 +346,6 @@
     floorDisc.position.y = 0.01;
     trayGroup.add(floorDisc);
 
-    // Translucent Cup Dome (visible strongly in Cup mode, subtle holographic guide in Dice mode)
     const domeGeo = new THREE.CylinderGeometry(2.15, 2.35, 2.7, 36, 1, true);
     const domeMat = new THREE.MeshPhongMaterial({
       color: 0x38bdf8,
@@ -379,55 +367,67 @@
 
     scene.add(trayGroup);
 
-    // Dynamic 3D Dice Meshes Pool
-    const twinDicePool = [];
-    function createDieFaceTexture(pipCount, isLocked) {
+    // Map<dieId, { mesh, lastFace, lastStatus }> for strict 1:1 physical-to-virtual identity
+    const twinDiceById = new Map();
+    const cupSimPool = [];
+
+    function createDieFaceTexture(dieId, pipCount, status) {
       const c = document.createElement("canvas");
       c.width = 128;
       c.height = 128;
       const ctx = c.getContext("2d");
-      ctx.fillStyle = isLocked ? "#f8fafc" : "#cbd5e1";
+      const isLocked = status === "VERIFIED";
+      const isOccluded = status === "OCCLUDED";
+
+      ctx.fillStyle = isLocked ? "#f8fafc" : isOccluded ? "#1e293b" : "#cbd5e1";
       ctx.fillRect(0, 0, 128, 128);
-      ctx.strokeStyle = isLocked ? "#00ff88" : "#38bdf8";
+      ctx.strokeStyle = isLocked ? "#00ff88" : isOccluded ? "#f97316" : "#ffd60a";
       ctx.lineWidth = 8;
       ctx.strokeRect(4, 4, 120, 120);
 
-      ctx.fillStyle = "#0f172a";
+      // ID tag in top-left corner of cube
+      ctx.fillStyle = isLocked ? "#047857" : "#334155";
+      ctx.fillRect(8, 8, 38, 22);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 14px monospace";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`#${dieId}`, 12, 19);
+
+      ctx.fillStyle = isOccluded ? "#94a3b8" : "#0f172a";
       const pos = {
-        1: [[64, 64]],
-        2: [[34, 34], [94, 94]],
-        3: [[34, 34], [64, 64], [94, 94]],
-        4: [[34, 34], [94, 34], [34, 94], [94, 94]],
-        5: [[34, 34], [94, 34], [64, 64], [34, 94], [94, 94]],
-        6: [[34, 30], [94, 30], [34, 64], [94, 64], [34, 98], [94, 98]]
+        1: [[64, 68]],
+        2: [[36, 40], [92, 96]],
+        3: [[36, 40], [64, 68], [92, 96]],
+        4: [[36, 40], [92, 40], [36, 96], [92, 96]],
+        5: [[36, 40], [92, 40], [64, 68], [36, 96], [92, 96]],
+        6: [[36, 36], [92, 36], [36, 68], [92, 68], [36, 100], [92, 100]]
       };
       const pts = pos[pipCount] || [];
       pts.forEach(([px, py]) => {
         ctx.beginPath();
-        ctx.arc(px, py, 11, 0, Math.PI * 2);
+        ctx.arc(px, py, 10, 0, Math.PI * 2);
         ctx.fill();
       });
       if (!pts.length) {
-        ctx.font = "bold 46px monospace";
+        ctx.font = "bold 42px monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText("?", 64, 66);
+        ctx.fillText(isOccluded ? "CUP" : "?", 64, 70);
       }
       return new THREE.CanvasTexture(c);
     }
 
-    function ensureTwinDiceCount(count) {
-      while (twinDicePool.length < count) {
-        const geo = new THREE.BoxGeometry(0.56, 0.56, 0.56);
+    function getOrCreateTwinDie(dieId) {
+      if (!twinDiceById.has(dieId)) {
+        const geo = new THREE.BoxGeometry(0.58, 0.58, 0.58);
         const mats = Array.from({ length: 6 }, () => new THREE.MeshPhongMaterial({ color: 0xe2e8f0 }));
         const mesh = new THREE.Mesh(geo, mats);
         mesh.position.y = 0.30;
         scene.add(mesh);
-        twinDicePool.push({ mesh, lastFace: -1, lastLocked: null });
+        twinDiceById.set(dieId, { mesh, lastFace: -1, lastStatus: "" });
       }
-      twinDicePool.forEach((item, idx) => {
-        item.mesh.visible = idx < count;
-      });
+      return twinDiceById.get(dieId);
     }
 
     function update3DTwin(nowMs) {
@@ -439,52 +439,90 @@
       }
 
       const isCupMode = currentMode === "cup";
-      domeMat.opacity = isCupMode ? 0.16 : 0.06;
-      domeWire.material.opacity = isCupMode ? 0.45 : 0.22;
+      const dets = serverDetections || [];
+      const hasOccluded = dets.some(d => d.status === "OCCLUDED") || sceneOcclusionRatio > 0.38;
 
-      if (isCupMode && motionEnergy > 0.14) {
-        // Shake physics simulation inside cup
-        trayGroup.position.x = Math.sin(nowMs * 0.045) * 0.22;
-        trayGroup.rotation.z = Math.cos(nowMs * 0.04) * 0.08;
-        ensureTwinDiceCount(2);
-        twinDicePool.slice(0, 2).forEach((item, idx) => {
-          const phase = nowMs * 0.018 + idx * 2.1;
-          item.mesh.position.set(
-            Math.cos(phase) * 0.85,
-            0.35 + Math.abs(Math.sin(phase * 1.7)) * 1.35,
-            Math.sin(phase * 1.3) * 0.85
+      domeMat.opacity = (isCupMode || hasOccluded) ? 0.22 : 0.06;
+      domeWire.material.opacity = (isCupMode || hasOccluded) ? 0.55 : 0.22;
+
+      if (isCupMode) {
+        twinDiceById.forEach(entry => { entry.mesh.visible = false; });
+        while (cupSimPool.length < 2) {
+          const m = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 0.55, 0.55),
+            new THREE.MeshPhongMaterial({ color: 0x38bdf8 })
           );
-          item.mesh.rotation.set(phase * 1.9, phase * 2.3, phase * 1.4);
-        });
-      } else {
-        trayGroup.position.x *= 0.85;
-        trayGroup.rotation.z *= 0.85;
-        const dets = serverDetections || [];
-        ensureTwinDiceCount(dets.length);
-
-        dets.forEach((det, idx) => {
-          const item = twinDicePool[idx];
-          const nx = (det.x + det.w * 0.5 - 0.5) * 3.8;
-          const nz = (det.y + det.h * 0.5 - 0.5) * 3.8;
-          item.mesh.position.lerp(new THREE.Vector3(nx, 0.30, nz), 0.35);
-          item.mesh.rotation.set(0, 0, 0);
-
-          const f = det.face || 0;
-          const locked = det.status === "VERIFIED";
-          if (item.lastFace !== f || item.lastLocked !== locked) {
-            const topTex = createDieFaceTexture(f, locked);
-            item.mesh.material[2].map = topTex; // +Y top face
-            item.mesh.material[2].needsUpdate = true;
-            item.lastFace = f;
-            item.lastLocked = locked;
+          scene.add(m);
+          cupSimPool.push(m);
+        }
+        cupSimPool.forEach((m, idx) => {
+          m.visible = true;
+          if (motionEnergy > 0.14) {
+            const phase = nowMs * 0.018 + idx * 2.1;
+            m.position.set(Math.cos(phase) * 0.85, 0.35 + Math.abs(Math.sin(phase * 1.7)) * 1.35, Math.sin(phase * 1.3) * 0.85);
+            m.rotation.set(phase * 1.9, phase * 2.3, phase * 1.4);
+          } else {
+            m.position.set((idx - 0.5) * 1.1, 0.30, 0);
+            m.rotation.set(0, 0, 0);
           }
         });
+        document.getElementById("twinStatus").textContent = "CUP SIM • 1,800 RUNS";
+        document.getElementById("twinStatus").className = "status-ok";
+      } else {
+        cupSimPool.forEach(m => { m.visible = false; });
+        trayGroup.position.x *= 0.85;
+        trayGroup.rotation.z *= 0.85;
+
+        const activeIds = new Set(dets.map(d => d.id));
+        for (const [id, entry] of twinDiceById.entries()) {
+          if (!activeIds.has(id)) {
+            scene.remove(entry.mesh);
+            twinDiceById.delete(id);
+          }
+        }
+
+        let verifiedCount = 0;
+        dets.forEach(det => {
+          const entry = getOrCreateTwinDie(det.id);
+          entry.mesh.visible = true;
+          const nx = (det.x + det.w * 0.5 - 0.5) * 3.8;
+          const nz = (det.y + det.h * 0.5 - 0.5) * 3.8;
+          entry.mesh.position.lerp(new THREE.Vector3(nx, 0.30, nz), 0.38);
+          entry.mesh.rotation.set(0, 0, 0);
+
+          const f = det.face || 0;
+          const st = det.status || "STABILIZING";
+          if (st === "VERIFIED") verifiedCount++;
+
+          if (entry.lastFace !== f || entry.lastStatus !== st) {
+            const topTex = createDieFaceTexture(det.id, f, st);
+            entry.mesh.material[2].map = topTex;
+            entry.mesh.material[2].needsUpdate = true;
+            entry.lastFace = f;
+            entry.lastStatus = st;
+          }
+        });
+
+        const statusEl = document.getElementById("twinStatus");
+        if (hasOccluded) {
+          statusEl.textContent = "CUP OCCLUSION • TRACKS HELD";
+          statusEl.className = "status-warn";
+        } else if (dets.length > 0 && verifiedCount === dets.length) {
+          statusEl.textContent = `SYNCED • ${verifiedCount}/${dets.length} LOCKED`;
+          statusEl.className = "status-ok";
+        } else if (dets.length > 0) {
+          statusEl.textContent = `SYNCING • ${verifiedCount}/${dets.length} LOCKED`;
+          statusEl.className = "status-warn";
+        } else {
+          statusEl.textContent = "AWAITING DICE";
+          statusEl.className = "status-warn";
+        }
       }
 
       renderer.render(scene, camera);
     }
 
-    // ================= CAMERA & TELEMETRY LOOP =================
+    // ================= CAMERA, MOTION & OCCLUSION TELEMETRY =================
     async function startCamera() {
       if (currentStream) {
         currentStream.getTracks().forEach(t => t.stop());
@@ -501,8 +539,8 @@
       }
     }
 
-    function computeFrameMotion() {
-      if (video.readyState < 2) return 0;
+    function analyzeFrameTelemetry() {
+      if (video.readyState < 2) return { motion: 0, occlusion: 0 };
       const vw = video.videoWidth || 640;
       const vh = video.videoHeight || 480;
       const sw = vw / zoomLevel;
@@ -515,22 +553,36 @@
 
       let diffSum = 0;
       let samples = 0;
+      let lowSatDarkOrMetallic = 0;
       const curr = new Uint8Array(160 * 120);
       let p = 0;
+
       for (let y = 0; y < 480; y += 4) {
         for (let x = 0; x < 640; x += 4) {
           const i = (y * 640 + x) * 4;
-          const g = (small[i] + small[i + 1] + small[i + 2]) / 3;
-          curr[p] = g;
+          const r = small[i], g = small[i + 1], b = small[i + 2];
+          const lum = (r + g + b) / 3;
+          const maxC = Math.max(r, g, b);
+          const minC = Math.min(r, g, b);
+          // Detect large metallic/dark cup covering central viewport
+          if (x > 120 && x < 520 && y > 80 && y < 400) {
+            if ((maxC - minC) < 22 && lum < 115) {
+              lowSatDarkOrMetallic++;
+            }
+          }
+          curr[p] = lum;
           if (prevFrameGray) {
-            diffSum += Math.abs(g - prevFrameGray[p]);
+            diffSum += Math.abs(lum - prevFrameGray[p]);
             samples++;
           }
           p++;
         }
       }
       prevFrameGray = curr;
-      return samples > 0 ? Math.min(1.0, (diffSum / samples) / 28.0) : 0;
+      const motion = samples > 0 ? Math.min(1.0, (diffSum / samples) / 28.0) : 0;
+      const centerSamples = 100 * 80;
+      const occlusion = Math.min(1.0, lowSatDarkOrMetallic / centerSamples);
+      return { motion, occlusion };
     }
 
     function drawTelemetryTimeline() {
@@ -538,7 +590,6 @@
       const h = teleCanvas.height;
       teleCtx.clearRect(0, 0, w, h);
 
-      // Threshold guide line
       teleCtx.strokeStyle = "rgba(56, 189, 248, 0.22)";
       teleCtx.setLineDash([4, 4]);
       teleCtx.beginPath();
@@ -566,6 +617,7 @@
       overlayCtx.clearRect(0, 0, w, h);
 
       (serverDetections || []).forEach(det => {
+        if (det.status === "OCCLUDED") return;
         const bx = det.x * w;
         const by = det.y * h;
         const bw = det.w * w;
@@ -625,7 +677,6 @@
       }).join("");
     }
 
-    // Send frames to Python backend at ~4.5 FPS (every 220ms) so cloud never lags
     let lastSendMs = 0;
     let frameCount = 0;
     let lastFpsMs = performance.now();
@@ -640,11 +691,14 @@
         lastFpsMs = nowMs;
       }
 
-      motionEnergy = computeFrameMotion();
+      const tele = analyzeFrameTelemetry();
+      motionEnergy = tele.motion;
+      sceneOcclusionRatio = tele.occlusion;
       telemetryHistory.push(motionEnergy);
       telemetryHistory.shift();
+
       document.getElementById("motionStateLabel").textContent =
-        motionEnergy > 0.16 ? "ACTIVE MOTION" : "SETTLED";
+        sceneOcclusionRatio > 0.42 ? "CUP OCCLUSION" : motionEnergy > 0.16 ? "ACTIVE MOTION" : "SETTLED";
 
       drawTelemetryTimeline();
       drawCameraOverlay();
@@ -658,6 +712,7 @@
           event_id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           action: currentMode === "cup" ? "cup_frame" : "dice_frame",
           motion: Number(motionEnergy.toFixed(3)),
+          occlusion: Number(sceneOcclusionRatio.toFixed(3)),
           b64: b64
         });
       }
@@ -665,15 +720,15 @@
       requestAnimationFrame(tick);
     }
 
-    // Controls
     document.getElementById("btnCapture").addEventListener("click", () => {
       if (video.readyState >= 2) {
-        computeFrameMotion();
+        analyzeFrameTelemetry();
         const b64 = offscreen.toDataURL("image/jpeg", 0.85).split(",")[1];
         setComponentValue({
           event_id: `cap_${Date.now()}`,
           action: "capture_now",
           motion: 0.0,
+          occlusion: 0.0,
           b64: b64
         });
       }
@@ -682,6 +737,10 @@
     document.getElementById("btnReset").addEventListener("click", () => {
       serverDetections = [];
       commonGroups = [];
+      for (const entry of twinDiceById.values()) {
+        scene.remove(entry.mesh);
+      }
+      twinDiceById.clear();
       renderOutcomeCards();
       setComponentValue({ event_id: `rst_${Date.now()}`, action: "reset_lock" });
     });
@@ -696,7 +755,6 @@
       document.getElementById("zoomVal").textContent = `${zoomLevel.toFixed(1)}x`;
     });
 
-    // Listen for Streamlit Python args
     window.addEventListener("message", (event) => {
       if (event.data && event.data.type === "streamlit:render") {
         const args = event.data.args || {};

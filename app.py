@@ -70,8 +70,8 @@ def mobile_cam(
 
 if "dice_tracker" not in st.session_state:
     st.session_state.dice_tracker = DiceTracker(
-        max_distance=95.0,
-        max_missing=8,
+        max_distance=110.0,
+        max_missing=16,
         min_stable_frames=2,
         consensus_window=9,
     )
@@ -119,13 +119,13 @@ def run_monte_carlo_1800(num_dice=2, motion_energy=0.25):
     return top_groups
 
 
-def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False):
+def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occluded=False):
     h, w = bgr_frame.shape[:2]
     boxes = detect_dice_in_frame(bgr_frame)
-    tracker.update(boxes)
+    tracker.update(boxes, scene_occluded=scene_occluded)
 
     for tid, tinfo in list(tracker.tracks.items()):
-        if tinfo["missing"] > 0:
+        if tinfo["missing"] > 0 or tinfo.get("occluded"):
             continue
         bx, by, bw, bh = tinfo["box"]
         x1, y1 = max(0, bx), max(0, by)
@@ -247,11 +247,13 @@ if nav_mode == "Live Camera":
                 st.session_state.common_groups_ui = []
             elif action in ("dice_frame", "capture_now"):
                 frame_bgr = decode_b64_to_bgr(cam_event.get("b64"))
+                is_occluded = float(cam_event.get("occlusion", 0.0)) > 0.45
                 if frame_bgr is not None:
                     summary, norm_dets = process_bgr_frame(
                         frame_bgr,
                         st.session_state.dice_tracker,
                         force_instant_lock=(action == "capture_now"),
+                        scene_occluded=is_occluded,
                     )
                     st.session_state.server_detections = norm_dets
                     st.session_state.common_groups_ui = summary["common_groups"]
