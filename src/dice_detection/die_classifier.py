@@ -57,9 +57,10 @@ def _order_quad_points(pts):
 
 def rectify_top_face(crop_bgr):
     """
-    Detects the dominant top-face quadrilateral of a die crop and warps it
-    into a flat 128x128 canonical square; trims 6% outer margin on fallback
-    so background pixels around rounded/padded boxes never bleed into features.
+    Phase 3 Top-Face Extraction:
+    1. Isolates the dominant top-face contour from background and shaded side faces.
+    2. Warps 4-corner polygons via perspective homography, or deskews rounded-corner
+       dice via minAreaRect into a flat 128x128 canonical top-face square.
     """
     if crop_bgr is None or crop_bgr.size == 0:
         return None
@@ -77,10 +78,10 @@ def rectify_top_face(crop_bgr):
     is_light_die = abs(p75 - p50) <= abs(p25 - p50)
 
     if is_light_die:
-        thresh_val = max(35, p75 - 28.0)
+        thresh_val = max(35, p75 - 26.0)
         _, face_mask = cv2.threshold(blurred, thresh_val, 255, cv2.THRESH_BINARY)
     else:
-        thresh_val = min(220, p25 + 28.0)
+        thresh_val = min(220, p25 + 26.0)
         _, face_mask = cv2.threshold(blurred, thresh_val, 255, cv2.THRESH_BINARY_INV)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_CLOSE, (5, 5))
@@ -102,7 +103,20 @@ def rectify_top_face(crop_bgr):
                 M = cv2.getPerspectiveTransform(src_pts, dst_pts)
                 return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
 
-    ix, iy = max(1, int(w * 0.06)), max(1, int(h * 0.06))
+            # Fallback for rounded-corner rotated dice: deskew using minAreaRect
+            rect_box = cv2.minAreaRect(largest)
+            box_w, box_h = rect_box[1]
+            if box_w >= 12 and box_h >= 12 and 0.65 <= (box_w / float(box_h)) <= 1.54:
+                box_pts = cv2.boxPoints(rect_box).astype(np.float32)
+                src_pts = _order_quad_points(box_pts)
+                dst_pts = np.array(
+                    [[0, 0], [RECT_SIZE - 1, 0], [RECT_SIZE - 1, RECT_SIZE - 1], [0, RECT_SIZE - 1]],
+                    dtype=np.float32,
+                )
+                M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+                return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
+
+    ix, iy = max(1, int(w * 0.05)), max(1, int(h * 0.05))
     trimmed = crop_bgr[iy : h - iy, ix : w - ix]
     if trimmed.size == 0:
         trimmed = crop_bgr
@@ -127,6 +141,7 @@ def _is_light_die_body(blurred_gray):
 
 def extract_rectified_pips(rect_bgr):
     """
+    Phase 4 Pip Detection:
     Extracts circular pips inside the rectified 128x128 top face using
     polarity-aware multi-threshold consensus (Otsu + Adaptive + CLAHE).
     """
@@ -135,8 +150,6 @@ def extract_rectified_pips(rect_bgr):
 
     is_light_die = _is_light_die_body(blurred)
     inv_flag = cv2.THRESH_BINARY_INV if is_light_die else cv2.THRESH_BINARY
-    # Positive C subtracts from local mean (THRESH_BINARY_INV: dark pips < mean - C)
-    # Negative C adds to local mean (THRESH_BINARY: bright white pips > mean + |C|)
     c1 = 7 if is_light_die else -7
     c2 = 8 if is_light_die else -8
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4)).apply(blurred)
@@ -146,6 +159,7 @@ def extract_rectified_pips(rect_bgr):
         cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, inv_flag, 35, c1),
         cv2.adaptiveThreshold(clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, inv_flag, 35, c2),
     ]
+
     vote_buckets = []
 
     for mask in masks:
@@ -210,6 +224,10 @@ def extract_rectified_pips(rect_bgr):
 
 
 def _filter_top_face_pips(pips):
+    """
+    Excludes lower-edge side-face pips when a 3D angled die shows both top
+    and side faces inside one bounding box.
+    """
     if len(pips) <= 1:
         return pips
 
@@ -277,7 +295,6 @@ def extract_die_features(rect_bgr, pips=None, snap_err=1.0):
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     lab = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
 
-    # Evaluate inside 14 px inset so outer bounding-box padding never distorts uniformity
     core_gray = gray[14 : RECT_SIZE - 14, 14 : RECT_SIZE - 14]
     p10, p25, p50, p75, p90 = np.percentile(core_gray, [10, 25, 50, 75, 90])
     body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
