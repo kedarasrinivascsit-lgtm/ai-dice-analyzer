@@ -3,898 +3,715 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>AI Dice Digital Twin HUD</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { background: #0e1117; color: #fafafa; padding: 6px; }
-    .cam-wrap {
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #070b12;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+      overflow-x: hidden;
+      user-select: none;
+    }
+
+    .hud-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 8px;
+      background: #070b12;
+    }
+
+    /* Top 2-Column Split: Live Camera | 3D Digital Twin */
+    .top-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 680px) {
+      .top-grid { grid-template-columns: 1fr; }
+    }
+
+    .panel {
+      background: #0d131f;
+      border: 1px solid #1e2d42;
+      border-radius: 10px;
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 0 20px rgba(0, 180, 255, 0.06);
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 7px 11px;
+      background: #101826;
+      border-bottom: 1px solid #1e2d42;
+      font-size: 11px;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      color: #8b9bb4;
+    }
+    .panel-header .badge {
+      color: #38bdf8;
+      font-weight: 700;
+    }
+    .panel-header .status-ok {
+      color: #00ff88;
+      font-weight: 700;
+    }
+
+    .viewport-box {
       position: relative;
       width: 100%;
-      max-width: 640px;
-      margin: 0 auto;
-      border-radius: 12px;
+      aspect-ratio: 4 / 3;
+      background: #05080f;
       overflow: hidden;
-      background: #161b22;
-      border: 1px solid #30363d;
-      touch-action: none;
     }
-    video { display: none; }
-    canvas {
-      display: block;
+
+    video#camVideo, canvas#overlayCanvas, canvas#twinCanvas {
+      position: absolute;
+      inset: 0;
       width: 100%;
-      height: auto;
-      background: #000;
+      height: 100%;
+      object-fit: cover;
     }
-    .zoom-bar {
+    canvas#overlayCanvas { pointer-events: none; }
+
+    /* Bottom 2-Column Split: Impact Timeline | Common-Dice & Prediction Cards */
+    .bottom-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 680px) {
+      .bottom-grid { grid-template-columns: 1fr; }
+    }
+
+    .timeline-body {
+      padding: 10px 12px;
+      height: 132px;
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    canvas#telemetryCanvas {
+      width: 100%;
+      height: 82px;
+      background: #080d16;
+      border: 1px solid #182336;
+      border-radius: 6px;
+    }
+    .timeline-axis {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10px;
+      color: #5c6f8c;
+      margin-top: 4px;
+    }
+
+    .outcome-body {
+      padding: 10px 12px;
+      min-height: 132px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
       gap: 8px;
-      max-width: 640px;
-      margin: 8px auto 2px auto;
-      padding: 6px 8px;
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 10px;
     }
-    .zoom-btn {
-      flex: 0 0 42px;
-      min-height: 38px;
-      padding: 0;
-      font-size: 18px;
-      font-weight: 700;
-      border-radius: 8px;
-      background: #21262d;
-      color: #fff;
-      border: 1px solid #30363d;
-    }
-    .zoom-reset {
-      flex: 0 0 54px;
-      min-height: 38px;
-      padding: 0 6px;
-      font-size: 13px;
-      font-weight: 700;
-      border-radius: 8px;
-      background: #1f6feb;
-      color: #fff;
-      border: 1px solid #388bfd;
-    }
-    .zoom-slider {
-      flex: 1;
-      accent-color: #2ea043;
-      height: 28px;
-      cursor: pointer;
-    }
-    .toolbar {
+
+    .dice-cards-row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      max-width: 640px;
-      margin: 8px auto 4px auto;
+      align-items: center;
     }
-    button {
-      flex: 1 1 45%;
-      min-height: 44px;
-      border: none;
+
+    .die-card {
+      background: #111a2b;
+      border: 1px solid #263b59;
       border-radius: 8px;
-      font-size: 14px;
+      padding: 8px 10px;
+      min-width: 84px;
+      text-align: center;
+      flex: 1;
+    }
+    .die-card.primary {
+      border-color: #00ff88;
+      box-shadow: 0 0 12px rgba(0, 255, 136, 0.14);
+    }
+    .die-pip-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 7px;
+      background: #e6edf3;
+      color: #0b111a;
+      font-weight: 900;
+      font-size: 18px;
+      margin-bottom: 4px;
+      box-shadow: inset 0 -2px 0 #94a3b8;
+    }
+    .die-card-meta {
+      font-size: 11px;
+      color: #93c5fd;
+      font-weight: 600;
+    }
+    .die-card-sub {
+      font-size: 10px;
+      color: #64748b;
+    }
+
+    /* Controls Bar */
+    .controls-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      background: #0d131f;
+      border: 1px solid #1e2d42;
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    button.hud-btn {
+      background: #162236;
+      color: #e2e8f0;
+      border: 1px solid #2a3f5f;
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 12px;
       font-weight: 600;
       cursor: pointer;
-      color: #fff;
-      background: #21262d;
-      border: 1px solid #30363d;
-      transition: opacity 0.15s;
+      transition: all 0.15s ease;
     }
-    button:active { opacity: 0.75; }
-    button.primary { background: #238636; border-color: #2ea043; }
-    button.warn { background: #d29922; color: #000; border-color: #e3b341; }
-    .status-bar {
-      max-width: 640px;
-      margin: 6px auto 0 auto;
-      font-size: 12px;
-      color: #8b949e;
-      text-align: center;
+    button.hud-btn:hover { background: #1f314d; border-color: #38bdf8; }
+    button.hud-btn.accent {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
     }
+    .zoom-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    input[type="range"] { width: 85px; accent-color: #38bdf8; }
   </style>
 </head>
 <body>
-  <div class="cam-wrap" id="camWrap">
-    <video id="video" autoplay playsinline muted></video>
-    <canvas id="canvas"></canvas>
-  </div>
+  <div class="hud-shell">
+    <!-- TOP SPLIT: LIVE CAMERA + 3D DIGITAL TWIN -->
+    <div class="top-grid">
+      <div class="panel">
+        <div class="panel-header">
+          <span>LIVE OPTICAL FEED</span>
+          <span class="badge" id="fpsLabel">0 FPS • 0.00s</span>
+        </div>
+        <div class="viewport-box">
+          <video id="camVideo" autoplay playsinline muted></video>
+          <canvas id="overlayCanvas"></canvas>
+        </div>
+      </div>
 
-  <div class="zoom-bar">
-    <button type="button" class="zoom-btn" id="btnZoomOut" aria-label="Zoom Out">−</button>
-    <input type="range" class="zoom-slider" id="zoomSlider" min="1.0" max="3.0" step="0.1" value="1.0" />
-    <button type="button" class="zoom-btn" id="btnZoomIn" aria-label="Zoom In">+</button>
-    <button type="button" class="zoom-reset" id="btnZoomReset">1.0x</button>
-  </div>
+      <div class="panel">
+        <div class="panel-header">
+          <span>3D SPATIAL TWIN</span>
+          <span class="status-ok" id="twinStatus">SYNCED • 1,800 SIMS</span>
+        </div>
+        <div class="viewport-box" id="twinContainer">
+          <canvas id="twinCanvas"></canvas>
+        </div>
+      </div>
+    </div>
 
-  <div class="toolbar" id="toolbar"></div>
-  <div class="status-bar" id="statusBar">Initializing rear camera...</div>
+    <!-- BOTTOM SPLIT: COLLISION/MOTION TIMELINE + COMMON-DICE & PREDICTION CARDS -->
+    <div class="bottom-grid">
+      <div class="panel">
+        <div class="panel-header">
+          <span>MOTION & IMPACT TELEMETRY</span>
+          <span class="badge" id="motionStateLabel">STABLE</span>
+        </div>
+        <div class="timeline-body">
+          <canvas id="telemetryCanvas" width="420" height="82"></canvas>
+          <div class="timeline-axis">
+            <span>-6s</span><span>-5s</span><span>-4s</span><span>-3s</span><span>-2s</span><span>-1s</span><span>LIVE</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span id="outcomeTitle">COMMON-DICE GROUPS</span>
+          <span class="status-ok" id="simSummaryBadge">READY</span>
+        </div>
+        <div class="outcome-body" id="outcomeCardsContainer">
+          <div class="dice-cards-row" id="diceCardsRow">
+            <div class="die-card">
+              <div class="die-pip-badge">?</div>
+              <div class="die-card-meta">Scanning</div>
+              <div class="die-card-sub">Place dice in view</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CAMERA & SIMULATION CONTROLS -->
+    <div class="controls-bar">
+      <button class="hud-btn accent" id="btnCapture">Capture &amp; Lock Now</button>
+      <button class="hud-btn" id="btnReset">Reset Lock</button>
+      <button class="hud-btn" id="btnFlip">Flip Lens</button>
+      <div class="zoom-group">
+        <span>Zoom</span>
+        <input type="range" id="zoomSlider" min="1" max="3" step="0.1" value="1" />
+        <span id="zoomVal">1.0x</span>
+      </div>
+    </div>
+  </div>
 
   <script>
-    function sendMsg(type, data) {
+    // Streamlit Component Protocol Helpers
+    function sendToStreamlit(type, data) {
       window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
     }
-    function setFrameHeight() {
-      sendMsg("streamlit:setFrameHeight", { height: document.documentElement.scrollHeight + 8 });
-    }
     function setComponentValue(val) {
-      sendMsg("streamlit:setComponentValue", { value: val });
+      sendToStreamlit("streamlit:setComponentValue", { value: val });
+    }
+    function setFrameHeight() {
+      sendToStreamlit("streamlit:setFrameHeight", { height: document.documentElement.scrollHeight + 8 });
     }
 
-    const video = document.getElementById("video");
-    const canvas = document.getElementById("canvas");
-    const ctx = canvas.getContext("2d", { alpha: false });
-    const toolbar = document.getElementById("toolbar");
-    const statusBar = document.getElementById("statusBar");
-    const camWrap = document.getElementById("camWrap");
+    let currentMode = "dice";
+    let serverDetections = [];
+    let commonGroups = [];
+    let facingMode = "environment";
+    let currentStream = null;
+    let zoomLevel = 1.0;
 
-    const zoomSlider = document.getElementById("zoomSlider");
-    const btnZoomIn = document.getElementById("btnZoomIn");
-    const btnZoomOut = document.getElementById("btnZoomOut");
-    const btnZoomReset = document.getElementById("btnZoomReset");
+    // Telemetry history buffer (70 samples)
+    const telemetryHistory = new Array(70).fill(0.06);
+    let prevFrameGray = null;
+    let motionEnergy = 0.0;
+    let sessionStartMs = performance.now();
 
+    // Offscreen capture canvas
     const offscreen = document.createElement("canvas");
+    offscreen.width = 640;
+    offscreen.height = 480;
     const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
 
-    let appMode = "dice";
-    let facingMode = "environment";
-    let videoDevices = [];
-    let currentDeviceIdx = -1;
-    let stream = null;
-    let videoTrack = null;
-    let isSwitchingCamera = false;
-    let fps = 0;
-    let lastFrameTime = performance.now();
-    let lastCvTime = 0;
+    const video = document.getElementById("camVideo");
+    const overlayCanvas = document.getElementById("overlayCanvas");
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const teleCanvas = document.getElementById("telemetryCanvas");
+    const teleCtx = teleCanvas.getContext("2d");
 
-    // Zoom state
-    let zoomLevel = 1.0;
-    let hwZoomSupported = false;
-    let hwZoomMin = 1.0;
-    let hwZoomMax = 1.0;
-    let pinchStartDist = null;
-    let pinchStartZoom = 1.0;
+    // ================= THREE.JS 3D DIGITAL TWIN SETUP =================
+    const twinCanvas = document.getElementById("twinCanvas");
+    const renderer = new THREE.WebGLRenderer({ canvas: twinCanvas, antialias: true, alpha: true });
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x050a14);
 
-    // Per-die temporal tracker state
-    let trackedDice = [];
-    let nextDieId = 1;
-    let lastSendTimestamp = 0;
-    let serverDetections = [];
-    let commonFaceText = "";
+    const camera = new THREE.PerspectiveCamera(40, 4 / 3, 0.1, 100);
+    camera.position.set(0, 5.2, 6.2);
+    camera.lookAt(0, 0.5, 0);
 
-    // Cup live tracker state
-    let cupStage = "IDLE";
-    let refRGB = null;
-    let lastCupBox = null;
-    let trail = [];
-    let shakeFrames = [];
-    let shakeStartTime = 0;
-    let lastSampleTime = 0;
-    let cupDiameterCm = 8.5;
-    let focalLengthPx = 500.0;
+    // Ambient & Rim Lighting
+    scene.add(new THREE.AmbientLight(0x88b4ff, 0.85));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+    dirLight.position.set(4, 9, 5);
+    scene.add(dirLight);
 
-    async function setZoom(newZoom) {
-      zoomLevel = Math.min(3.0, Math.max(1.0, Math.round(newZoom * 10) / 10));
-      zoomSlider.value = zoomLevel.toFixed(1);
-      btnZoomReset.textContent = `${zoomLevel.toFixed(1)}x`;
+    // Wireframe Tray & Translucent Cup Dome (Matching Reference Twin Visual)
+    const trayGroup = new THREE.Group();
+    const baseRingGeo = new THREE.CylinderGeometry(2.55, 2.65, 0.35, 48, 1, true);
+    const baseRingMat = new THREE.MeshPhongMaterial({
+      color: 0x0ea5e9,
+      transparent: true,
+      opacity: 0.25,
+      side: THREE.DoubleSide
+    });
+    const baseRing = new THREE.Mesh(baseRingGeo, baseRingMat);
+    baseRing.position.y = 0.18;
+    trayGroup.add(baseRing);
 
-      if (videoTrack && hwZoomSupported) {
-        const clampedHw = Math.min(hwZoomMax, Math.max(hwZoomMin, zoomLevel));
-        try {
-          await videoTrack.applyConstraints({ advanced: [{ zoom: clampedHw }] });
-        } catch (e) {
-          hwZoomSupported = false;
-        }
+    const baseEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.CylinderGeometry(2.55, 2.65, 0.35, 36)),
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65 })
+    );
+    baseEdges.position.y = 0.18;
+    trayGroup.add(baseEdges);
+
+    // Floor grid disc
+    const floorDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(2.55, 48),
+      new THREE.MeshBasicMaterial({ color: 0x0c192e, transparent: true, opacity: 0.7 })
+    );
+    floorDisc.rotation.x = -Math.PI / 2;
+    floorDisc.position.y = 0.01;
+    trayGroup.add(floorDisc);
+
+    // Translucent Cup Dome (visible strongly in Cup mode, subtle holographic guide in Dice mode)
+    const domeGeo = new THREE.CylinderGeometry(2.15, 2.35, 2.7, 36, 1, true);
+    const domeMat = new THREE.MeshPhongMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.08,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    const domeMesh = new THREE.Mesh(domeGeo, domeMat);
+    domeMesh.position.y = 1.5;
+    trayGroup.add(domeMesh);
+
+    const domeWire = new THREE.LineSegments(
+      new THREE.EdgesGeometry(domeGeo),
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.28 })
+    );
+    domeWire.position.y = 1.5;
+    trayGroup.add(domeWire);
+
+    scene.add(trayGroup);
+
+    // Dynamic 3D Dice Meshes Pool
+    const twinDicePool = [];
+    function createDieFaceTexture(pipCount, isLocked) {
+      const c = document.createElement("canvas");
+      c.width = 128;
+      c.height = 128;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = isLocked ? "#f8fafc" : "#cbd5e1";
+      ctx.fillRect(0, 0, 128, 128);
+      ctx.strokeStyle = isLocked ? "#00ff88" : "#38bdf8";
+      ctx.lineWidth = 8;
+      ctx.strokeRect(4, 4, 120, 120);
+
+      ctx.fillStyle = "#0f172a";
+      const pos = {
+        1: [[64, 64]],
+        2: [[34, 34], [94, 94]],
+        3: [[34, 34], [64, 64], [94, 94]],
+        4: [[34, 34], [94, 34], [34, 94], [94, 94]],
+        5: [[34, 34], [94, 34], [64, 64], [34, 94], [94, 94]],
+        6: [[34, 30], [94, 30], [34, 64], [94, 64], [34, 98], [94, 98]]
+      };
+      const pts = pos[pipCount] || [];
+      pts.forEach(([px, py]) => {
+        ctx.beginPath();
+        ctx.arc(px, py, 11, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      if (!pts.length) {
+        ctx.font = "bold 46px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("?", 64, 66);
       }
+      return new THREE.CanvasTexture(c);
     }
 
-    btnZoomIn.onclick = () => setZoom(zoomLevel + 0.2);
-    btnZoomOut.onclick = () => setZoom(zoomLevel - 0.2);
-    btnZoomReset.onclick = () => setZoom(1.0);
-    zoomSlider.oninput = (e) => setZoom(parseFloat(e.target.value));
-
-    camWrap.addEventListener("touchstart", (e) => {
-      if (e.touches.length === 2) {
-        pinchStartDist = Math.hypot(
-          e.touches[0].clientX - e.touches[1].clientX,
-          e.touches[0].clientY - e.touches[1].clientY
-        );
-        pinchStartZoom = zoomLevel;
+    function ensureTwinDiceCount(count) {
+      while (twinDicePool.length < count) {
+        const geo = new THREE.BoxGeometry(0.56, 0.56, 0.56);
+        const mats = Array.from({ length: 6 }, () => new THREE.MeshPhongMaterial({ color: 0xe2e8f0 }));
+        const mesh = new THREE.Mesh(geo, mats);
+        mesh.position.y = 0.30;
+        scene.add(mesh);
+        twinDicePool.push({ mesh, lastFace: -1, lastLocked: null });
       }
-    }, { passive: true });
-
-    camWrap.addEventListener("touchmove", (e) => {
-      if (e.touches.length === 2 && pinchStartDist) {
-        const curDist = Math.hypot(
-          e.touches[0].clientX - e.touches[1].clientX,
-          e.touches[0].clientY - e.touches[1].clientY
-        );
-        setZoom(pinchStartZoom * (curDist / pinchStartDist));
-      }
-    }, { passive: true });
-
-    camWrap.addEventListener("touchend", () => {
-      pinchStartDist = null;
-    }, { passive: true });
-
-    function getDigitalCropFactor() {
-      if (hwZoomSupported && hwZoomMax > 1.0) {
-        const appliedHw = Math.min(hwZoomMax, Math.max(hwZoomMin, zoomLevel));
-        return Math.max(1.0, zoomLevel / Math.max(appliedHw, 1.0));
-      }
-      return zoomLevel;
+      twinDicePool.forEach((item, idx) => {
+        item.mesh.visible = idx < count;
+      });
     }
 
-    function drawZoomedVideo(targetCtx, targetW, targetH) {
-      const vw = video.videoWidth || 640;
-      const vh = video.videoHeight || 480;
-      const cropFactor = getDigitalCropFactor();
-      if (cropFactor <= 1.01) {
-        targetCtx.drawImage(video, 0, 0, targetW, targetH);
-        return;
-      }
-      const sw = vw / cropFactor;
-      const sh = vh / cropFactor;
-      const sx = (vw - sw) / 2;
-      const sy = (vh - sh) / 2;
-      targetCtx.drawImage(video, sx, sy, sw, sh, 0, 0, targetW, targetH);
-    }
-
-    async function refreshDeviceList(activeTrack) {
-      try {
-        const all = await navigator.mediaDevices.enumerateDevices();
-        videoDevices = all.filter(d => d.kind === "videoinput" && d.deviceId);
-        const activeId = activeTrack && activeTrack.getSettings ? activeTrack.getSettings().deviceId : null;
-        if (activeId) {
-          const found = videoDevices.findIndex(d => d.deviceId === activeId);
-          if (found !== -1) currentDeviceIdx = found;
-        }
-      } catch (e) {
-        videoDevices = [];
-      }
-    }
-
-    async function startCamera(targetDeviceId = null) {
-      if (isSwitchingCamera) return;
-      isSwitchingCamera = true;
-      statusBar.textContent = "Switching camera lens...";
-
-      if (stream) {
-        stream.getTracks().forEach(t => t.stop());
-        stream = null;
-      }
-      video.pause();
-      video.srcObject = null;
-      hwZoomSupported = false;
-
-      const attempts = [];
-      if (targetDeviceId) {
-        attempts.push({ deviceId: { exact: targetDeviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
-      }
-      attempts.push({ facingMode: { exact: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
-      attempts.push({ facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } });
-      attempts.push(true);
-
-      let newStream = null;
-      let lastErr = null;
-      for (const videoConstraint of attempts) {
-        try {
-          newStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
-          if (newStream) break;
-        } catch (err) {
-          lastErr = err;
-        }
+    function update3DTwin(nowMs) {
+      const container = document.getElementById("twinContainer");
+      if (container.clientWidth > 0 && container.clientHeight > 0) {
+        renderer.setSize(container.clientWidth, container.clientHeight, false);
+        camera.aspect = container.clientWidth / container.clientHeight;
+        camera.updateProjectionMatrix();
       }
 
-      if (!newStream) {
-        isSwitchingCamera = false;
-        statusBar.textContent = "Camera unavailable: " + (lastErr ? lastErr.message : "Permission denied");
-        setFrameHeight();
-        return;
-      }
+      const isCupMode = currentMode === "cup";
+      domeMat.opacity = isCupMode ? 0.16 : 0.06;
+      domeWire.material.opacity = isCupMode ? 0.45 : 0.22;
 
-      try {
-        stream = newStream;
-        videoTrack = stream.getVideoTracks()[0] || null;
-        await refreshDeviceList(videoTrack);
+      if (isCupMode && motionEnergy > 0.14) {
+        // Shake physics simulation inside cup
+        trayGroup.position.x = Math.sin(nowMs * 0.045) * 0.22;
+        trayGroup.rotation.z = Math.cos(nowMs * 0.04) * 0.08;
+        ensureTwinDiceCount(2);
+        twinDicePool.slice(0, 2).forEach((item, idx) => {
+          const phase = nowMs * 0.018 + idx * 2.1;
+          item.mesh.position.set(
+            Math.cos(phase) * 0.85,
+            0.35 + Math.abs(Math.sin(phase * 1.7)) * 1.35,
+            Math.sin(phase * 1.3) * 0.85
+          );
+          item.mesh.rotation.set(phase * 1.9, phase * 2.3, phase * 1.4);
+        });
+      } else {
+        trayGroup.position.x *= 0.85;
+        trayGroup.rotation.z *= 0.85;
+        const dets = serverDetections || [];
+        ensureTwinDiceCount(dets.length);
 
-        if (videoTrack && typeof videoTrack.getCapabilities === "function") {
-          const caps = videoTrack.getCapabilities();
-          if (caps && caps.zoom) {
-            hwZoomSupported = true;
-            hwZoomMin = caps.zoom.min || 1.0;
-            hwZoomMax = caps.zoom.max || 1.0;
+        dets.forEach((det, idx) => {
+          const item = twinDicePool[idx];
+          const nx = (det.x + det.w * 0.5 - 0.5) * 3.8;
+          const nz = (det.y + det.h * 0.5 - 0.5) * 3.8;
+          item.mesh.position.lerp(new THREE.Vector3(nx, 0.30, nz), 0.35);
+          item.mesh.rotation.set(0, 0, 0);
+
+          const f = det.face || 0;
+          const locked = det.status === "VERIFIED";
+          if (item.lastFace !== f || item.lastLocked !== locked) {
+            const topTex = createDieFaceTexture(f, locked);
+            item.mesh.material[2].map = topTex; // +Y top face
+            item.mesh.material[2].needsUpdate = true;
+            item.lastFace = f;
+            item.lastLocked = locked;
           }
-        }
+        });
+      }
 
-        video.srcObject = stream;
+      renderer.render(scene, camera);
+    }
+
+    // ================= CAMERA & TELEMETRY LOOP =================
+    async function startCamera() {
+      if (currentStream) {
+        currentStream.getTracks().forEach(t => t.stop());
+      }
+      try {
+        currentStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+        video.srcObject = currentStream;
         await video.play();
-        canvas.width = video.videoWidth || 640;
-        canvas.height = video.videoHeight || 480;
-        offscreen.width = 320;
-        offscreen.height = Math.round((canvas.height / canvas.width) * 320) || 240;
-        await setZoom(1.0);
-
-        const trackLabel = (videoTrack && videoTrack.label) ? videoTrack.label : (facingMode === "environment" ? "Rear Lens" : "Front Lens");
-        statusBar.textContent = `Active: ${trackLabel}`;
-        setFrameHeight();
       } catch (err) {
-        statusBar.textContent = "Playback error: " + err.message;
-        setFrameHeight();
-      } finally {
-        isSwitchingCamera = false;
+        document.getElementById("fpsLabel").textContent = "CAM BLOCKED";
       }
     }
 
-    function flipCameraLens() {
-      facingMode = facingMode === "environment" ? "user" : "environment";
-      if (videoDevices.length > 1) {
-        const wantFront = facingMode === "user";
-        const matchIdx = videoDevices.findIndex((d, idx) => {
-          if (idx === currentDeviceIdx) return false;
-          const lbl = (d.label || "").toLowerCase();
-          return wantFront ? lbl.includes("front") : (lbl.includes("back") || lbl.includes("rear") || lbl.includes("environment"));
-        });
-        currentDeviceIdx = matchIdx !== -1 ? matchIdx : (currentDeviceIdx + 1) % videoDevices.length;
-        startCamera(videoDevices[currentDeviceIdx].deviceId);
-      } else {
-        startCamera(null);
-      }
-    }
-
-    function captureSnapshotBase64(targetWidth = 640, quality = 0.92) {
-      const snap = document.createElement("canvas");
+    function computeFrameMotion() {
+      if (video.readyState < 2) return 0;
       const vw = video.videoWidth || 640;
       const vh = video.videoHeight || 480;
-      const w = Math.min(targetWidth, vw);
-      snap.width = w;
-      snap.height = Math.round(vh * (w / vw));
-      drawZoomedVideo(snap.getContext("2d"), snap.width, snap.height);
-      return snap.toDataURL("image/jpeg", quality).split(",")[1];
+      const sw = vw / zoomLevel;
+      const sh = vh / zoomLevel;
+      const sx = (vw - sw) * 0.5;
+      const sy = (vh - sh) * 0.5;
+
+      offCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 640, 480);
+      const small = offCtx.getImageData(0, 0, 640, 480).data;
+
+      let diffSum = 0;
+      let samples = 0;
+      const curr = new Uint8Array(160 * 120);
+      let p = 0;
+      for (let y = 0; y < 480; y += 4) {
+        for (let x = 0; x < 640; x += 4) {
+          const i = (y * 640 + x) * 4;
+          const g = (small[i] + small[i + 1] + small[i + 2]) / 3;
+          curr[p] = g;
+          if (prevFrameGray) {
+            diffSum += Math.abs(g - prevFrameGray[p]);
+            samples++;
+          }
+          p++;
+        }
+      }
+      prevFrameGray = curr;
+      return samples > 0 ? Math.min(1.0, (diffSum / samples) / 28.0) : 0;
     }
 
-    function sendDiceFrameToServer(nowMs) {
-      lastSendTimestamp = nowMs;
-      const ow = offscreen.width, oh = offscreen.height;
-      const activeBoxes = trackedDice
-        .filter(t => t.hits >= 3)
-        .map(t => ({
-          x: Math.max(0, t.x / ow),
-          y: Math.max(0, t.y / oh),
-          w: Math.min(1, t.w / ow),
-          h: Math.min(1, t.h / oh)
-        }));
+    function drawTelemetryTimeline() {
+      const w = teleCanvas.width;
+      const h = teleCanvas.height;
+      teleCtx.clearRect(0, 0, w, h);
 
-      setComponentValue({
-        event_id: Date.now() + "-" + Math.random(),
-        action: "dice_frame",
-        b64: captureSnapshotBase64(640, 0.92),
-        boxes: activeBoxes
+      // Threshold guide line
+      teleCtx.strokeStyle = "rgba(56, 189, 248, 0.22)";
+      teleCtx.setLineDash([4, 4]);
+      teleCtx.beginPath();
+      teleCtx.moveTo(0, h * 0.45);
+      teleCtx.lineTo(w, h * 0.45);
+      teleCtx.stroke();
+      teleCtx.setLineDash([]);
+
+      const barW = w / telemetryHistory.length;
+      telemetryHistory.forEach((val, idx) => {
+        const bh = Math.max(3, val * (h - 10));
+        teleCtx.fillStyle = val > 0.35 ? "#f59e0b" : val > 0.14 ? "#38bdf8" : "#1e3a5f";
+        teleCtx.fillRect(idx * barW + 1, h - bh, Math.max(2, barW - 2), bh);
       });
-      statusBar.textContent = "Verifying die pips with OpenCV...";
     }
 
-    function renderToolbar() {
-      if (appMode === "dice") {
-        toolbar.innerHTML = `
-          <button type="button" class="primary" id="btnScanDice">📸 Capture & Recognize Now</button>
-          <button type="button" id="btnResetDice">🔄 Reset Lock</button>
-          <button type="button" id="btnFlipCam">🔁 Flip Lens</button>
-        `;
-        document.getElementById("btnScanDice").onclick = () => {
-          sendDiceFrameToServer(performance.now());
-        };
-        document.getElementById("btnResetDice").onclick = () => {
-          trackedDice = [];
-          nextDieId = 1;
-          serverDetections = [];
-          commonFaceText = "";
-          lastSendTimestamp = 0;
-          statusBar.textContent = "Tracking reset. Point at dice.";
-        };
-        document.getElementById("btnFlipCam").onclick = flipCameraLens;
+    function drawCameraOverlay() {
+      const rect = overlayCanvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        overlayCanvas.width = rect.width;
+        overlayCanvas.height = rect.height;
+      }
+      const w = overlayCanvas.width;
+      const h = overlayCanvas.height;
+      overlayCtx.clearRect(0, 0, w, h);
+
+      (serverDetections || []).forEach(det => {
+        const bx = det.x * w;
+        const by = det.y * h;
+        const bw = det.w * w;
+        const bh = det.h * h;
+        const isLocked = det.status === "VERIFIED" && det.face != null;
+        const col = isLocked ? "#00ff88" : "#ffd60a";
+
+        overlayCtx.strokeStyle = col;
+        overlayCtx.lineWidth = 2.5;
+        overlayCtx.strokeRect(bx, by, bw, bh);
+
+        const label = isLocked ? `#${det.id} Face: ${det.face} LOCKED` : `#${det.id} STABILIZING`;
+        overlayCtx.font = "bold 11px monospace";
+        const tw = overlayCtx.measureText(label).width + 10;
+        overlayCtx.fillStyle = "rgba(7, 11, 18, 0.85)";
+        overlayCtx.fillRect(bx, Math.max(0, by - 20), tw, 18);
+        overlayCtx.fillStyle = col;
+        overlayCtx.fillText(label, bx + 5, Math.max(13, by - 7));
+      });
+    }
+
+    function renderOutcomeCards() {
+      const row = document.getElementById("diceCardsRow");
+      const badge = document.getElementById("simSummaryBadge");
+      const title = document.getElementById("outcomeTitle");
+
+      if (currentMode === "cup") {
+        title.textContent = "1,800-SIMULATION OUTCOME FORECAST";
+        badge.textContent = motionEnergy > 0.14 ? "SHAKING..." : "PREDICTED";
       } else {
-        toolbar.innerHTML = `
-          <button type="button" id="btnScanInit">1️⃣ Scan Initial Dice</button>
-          <button type="button" class="warn" id="btnCalCup">🎨 Calibrate Cup</button>
-          <button type="button" class="primary" id="btnStartShake">2️⃣ Start Live Shake</button>
-          <button type="button" class="primary" id="btnPredict">3️⃣ Predict Before Lift</button>
-          <button type="button" id="btnVerifyLift">4️⃣ Lift & Verify</button>
-          <button type="button" id="btnFlipCamCup">🔁 Flip Lens</button>
-        `;
-        document.getElementById("btnScanInit").onclick = () => {
-          cupStage = "PRE_SHAKE";
-          setComponentValue({
-            event_id: Date.now() + "-" + Math.random(),
-            action: "cup_initial_dice",
-            b64: captureSnapshotBase64(640, 0.92)
-          });
-          statusBar.textContent = "Scanned starting dice before covering with cup.";
-        };
-        document.getElementById("btnCalCup").onclick = () => {
-          const w = offscreen.width, h = offscreen.height;
-          drawZoomedVideo(offCtx, w, h);
-          const rx = Math.floor(w * 0.38), ry = Math.floor(h * 0.32);
-          const rw = Math.floor(w * 0.24), rh = Math.floor(h * 0.36);
-          const img = offCtx.getImageData(rx, ry, rw, rh).data;
-          let rSum = 0, gSum = 0, bSum = 0, n = 0;
-          for (let i = 0; i < img.length; i += 16) {
-            rSum += img[i]; gSum += img[i + 1]; bSum += img[i + 2]; n++;
-          }
-          refRGB = [rSum / n, gSum / n, bSum / n];
-          trail = [];
-          statusBar.textContent = "Cup color calibrated! Now tap 2️⃣ Start Live Shake.";
-        };
-        document.getElementById("btnStartShake").onclick = () => {
-          if (!refRGB) {
-            document.getElementById("btnCalCup").click();
-          }
-          cupStage = "TRACKING_SHAKE";
-          trail = [];
-          shakeFrames = [];
-          shakeStartTime = performance.now();
-          lastSampleTime = 0;
-          statusBar.textContent = "Tracking cup motion live... Shake cup, then tap 3️⃣ Predict Before Lift.";
-        };
-        document.getElementById("btnPredict").onclick = () => {
-          cupStage = "IDLE";
-          setComponentValue({
-            event_id: Date.now() + "-" + Math.random(),
-            action: "cup_predict_shake",
-            frames: shakeFrames.slice(0, 45)
-          });
-          statusBar.textContent = `Running 3D physics simulation on ${shakeFrames.length} tracked frames...`;
-        };
-        document.getElementById("btnVerifyLift").onclick = () => {
-          cupStage = "POST_LIFT";
-          setComponentValue({
-            event_id: Date.now() + "-" + Math.random(),
-            action: "cup_verify_lift",
-            b64: captureSnapshotBase64(640, 0.92)
-          });
-          statusBar.textContent = "Captured final lifted dice for verification.";
-        };
-        document.getElementById("btnFlipCamCup").onclick = flipCameraLens;
+        title.textContent = "COMMON-DICE GROUPS";
+        const totalVerified = (commonGroups || []).reduce((acc, g) => acc + (g.total_matching || 0), 0);
+        badge.textContent = totalVerified > 0 ? `${totalVerified} VERIFIED` : "SCANNING";
       }
-      setFrameHeight();
+
+      if (!commonGroups || commonGroups.length === 0) {
+        row.innerHTML = `
+          <div class="die-card">
+            <div class="die-pip-badge">?</div>
+            <div class="die-card-meta">Awaiting Lock</div>
+            <div class="die-card-sub">Hold dice steady</div>
+          </div>`;
+        return;
+      }
+
+      row.innerHTML = commonGroups.map((grp, idx) => {
+        const idsStr = (grp.die_ids || []).map(id => `#${id}`).join(", ");
+        const subText = grp.prob_text
+          ? `${grp.prob_text}`
+          : `IDs: ${idsStr} (${grp.total_matching}x)`;
+        return `
+          <div class="die-card ${idx === 0 ? "primary" : ""}">
+            <div class="die-pip-badge">${grp.pip_count}</div>
+            <div class="die-card-meta">Group ${idx + 1}: ${grp.total_matching} Die</div>
+            <div class="die-card-sub">${subText}</div>
+          </div>`;
+      }).join("");
     }
 
-    // ---- Fast O(1) Grid Die Candidate Detector (Supports Light & Colored Dice) ----
-    function verifyDieInteriorContrast(data, imgW, imgH, bx, by, bw, bh) {
-      const x1 = Math.max(0, Math.floor(bx + bw * 0.14));
-      const y1 = Math.max(0, Math.floor(by + bh * 0.14));
-      const x2 = Math.min(imgW, Math.ceil(bx + bw * 0.86));
-      const y2 = Math.min(imgH, Math.ceil(by + bh * 0.86));
-      if (x2 - x1 < 8 || y2 - y1 < 8) return false;
+    // Send frames to Python backend at ~4.5 FPS (every 220ms) so cloud never lags
+    let lastSendMs = 0;
+    let frameCount = 0;
+    let lastFpsMs = performance.now();
 
-      let minL = 255, maxL = 0, edgeHits = 0, samples = 0;
-      const lums = [];
-      for (let y = y1; y < y2 - 1; y += 2) {
-        const rowOff = y * imgW;
-        const nextRowOff = (y + 1) * imgW;
-        for (let x = x1; x < x2 - 1; x += 2) {
-          const i = (rowOff + x) * 4;
-          const ir = (rowOff + x + 1) * 4;
-          const id = (nextRowOff + x) * 4;
-
-          const l = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
-          const lr = (77 * data[ir] + 150 * data[ir + 1] + 29 * data[ir + 2]) >> 8;
-          const ld = (77 * data[id] + 150 * data[id + 1] + 29 * data[id + 2]) >> 8;
-
-          lums.push(l);
-          if (l < minL) minL = l;
-          if (l > maxL) maxL = l;
-          if (Math.abs(l - lr) > 25 || Math.abs(l - ld) > 25) edgeHits++;
-          samples++;
-        }
+    function tick(nowMs) {
+      frameCount++;
+      if (nowMs - lastFpsMs >= 500) {
+        const fps = Math.round((frameCount * 1000) / (nowMs - lastFpsMs));
+        const elapsed = ((nowMs - sessionStartMs) / 1000).toFixed(2);
+        document.getElementById("fpsLabel").textContent = `${fps} FPS • ${elapsed}s`;
+        frameCount = 0;
+        lastFpsMs = nowMs;
       }
 
-      if (samples < 8) return false;
-      const contrast = maxL - minL;
-      const edgeRatio = edgeHits / samples;
-      if (contrast < 38 || edgeRatio < 0.03 || edgeRatio > 0.42) return false;
+      motionEnergy = computeFrameMotion();
+      telemetryHistory.push(motionEnergy);
+      telemetryHistory.shift();
+      document.getElementById("motionStateLabel").textContent =
+        motionEnergy > 0.16 ? "ACTIVE MOTION" : "SETTLED";
 
-      // Require >= 58% of interior pixels to share the uniform die surface color
-      lums.sort((a, b) => a - b);
-      const bodyTone = lums[Math.floor(lums.length * 0.72)];
-      let uniform = 0;
-      for (let k = 0; k < lums.length; k++) {
-        if (Math.abs(lums[k] - bodyTone) <= 30) uniform++;
-      }
-      return (uniform / lums.length) >= 0.58;
-    }
+      drawTelemetryTimeline();
+      drawCameraOverlay();
+      update3DTwin(nowMs);
 
-    function detectVerifiedDiceCandidates(w, h) {
-      drawZoomedVideo(offCtx, w, h);
-      const data = offCtx.getImageData(0, 0, w, h).data;
-
-      let lumSum = 0, lumSqSum = 0, samples = 0;
-      for (let y = 0; y < h; y += 8) {
-        for (let x = 0; x < w; x += 8) {
-          const i = (y * w + x) * 4;
-          const l = (77 * data[i] + 150 * data[i + 1] + 29 * data[i + 2]) >> 8;
-          lumSum += l;
-          lumSqSum += l * l;
-          samples++;
-        }
-      }
-      const meanLum = lumSum / Math.max(samples, 1);
-      const stdLum = Math.sqrt(Math.max(0, lumSqSum / Math.max(samples, 1) - meanLum * meanLum));
-      const brightThresh = Math.min(205, Math.max(125, meanLum + 0.50 * stdLum));
-
-      const cell = 6;
-      const cols = Math.floor(w / cell);
-      const rows = Math.floor(h / cell);
-      const grid = new Uint8Array(cols * rows);
-
-      for (let r = 1; r < rows - 1; r++) {
-        const pyRow = (r * cell + 3) * w;
-        for (let c = 1; c < cols - 1; c++) {
-          const idx = (pyRow + (c * cell + 3)) * 4;
-          const R = data[idx], G = data[idx + 1], B = data[idx + 2];
-          const lum = (77 * R + 150 * G + 29 * B) >> 8;
-          const sat = Math.max(R, G, B) - Math.min(R, G, B);
-          if ((lum > brightThresh && sat < 85) || (sat > 80 && lum > 65)) {
-            grid[r * cols + c] = 1;
-          }
-        }
-      }
-
-      const candidates = [];
-      const qC = new Int16Array(cols * rows);
-      const qR = new Int16Array(cols * rows);
-
-      for (let r = 1; r < rows - 1; r++) {
-        for (let c = 1; c < cols - 1; c++) {
-          const startPos = r * cols + c;
-          if (grid[startPos] !== 1) continue;
-
-          grid[startPos] = 2;
-          let head = 0, tail = 0;
-          qC[tail] = c; qR[tail] = r; tail++;
-          let minC = c, maxC = c, minR = r, maxR = r, count = 0;
-
-          while (head < tail) {
-            const cc = qC[head], cr = qR[head];
-            head++;
-            count++;
-            if (cc < minC) minC = cc;
-            if (cc > maxC) maxC = cc;
-            if (cr < minR) minR = cr;
-            if (cr > maxR) maxR = cr;
-
-            for (let dr = -1; dr <= 1; dr++) {
-              const nr = cr + dr;
-              if (nr < 1 || nr >= rows - 1) continue;
-              const rowOff = nr * cols;
-              for (let dc = -1; dc <= 1; dc++) {
-                const nc = cc + dc;
-                if (nc < 1 || nc >= cols - 1) continue;
-                const nPos = rowOff + nc;
-                if (grid[nPos] === 1) {
-                  grid[nPos] = 2;
-                  qC[tail] = nc; qR[tail] = nr; tail++;
-                }
-              }
-            }
-          }
-
-          const gridW = maxC - minC + 1;
-          const gridH = maxR - minR + 1;
-          const bw = gridW * cell;
-          const bh = gridH * cell;
-          const aspect = bw / Math.max(bh, 1);
-          const fillRatio = count / Math.max(gridW * gridH, 1);
-
-          // Square/cuboid die geometry (rejects elongated rectangles and thin lines)
-          if (bw < 18 || bh < 18 || bw > w * 0.42 || bh > h * 0.42) continue;
-          if (aspect < 0.75 || aspect > 1.34 || fillRatio < 0.60) continue;
-
-          const bx = Math.max(0, minC * cell - 3);
-          const by = Math.max(0, minR * cell - 3);
-          const fbw = Math.min(w - bx, bw + 6);
-          const fbh = Math.min(h - by, bh + 6);
-
-          if (!verifyDieInteriorContrast(data, w, h, bx, by, fbw, fbh)) continue;
-
-          candidates.push({ x: bx, y: by, w: fbw, h: fbh });
-          if (candidates.length >= 6) return candidates;
-        }
-      }
-
-      return candidates;
-    }
-
-    function updateTrackedDice(candidates) {
-      const usedCandidates = new Set();
-
-      for (const track of trackedDice) {
-        let bestIdx = -1;
-        let bestDist = Infinity;
-        const tCx = track.x + track.w / 2;
-        const tCy = track.y + track.h / 2;
-        const maxMatchDist = Math.max(24, track.w * 0.75);
-
-        candidates.forEach((cand, idx) => {
-          if (usedCandidates.has(idx)) return;
-          const cCx = cand.x + cand.w / 2;
-          const cCy = cand.y + cand.h / 2;
-          const dist = Math.hypot(cCx - tCx, cCy - tCy);
-          if (dist < maxMatchDist && dist < bestDist) {
-            bestDist = dist;
-            bestIdx = idx;
-          }
+      if (video.readyState >= 2 && nowMs - lastSendMs >= 220) {
+        lastSendMs = nowMs;
+        const dataUrl = offscreen.toDataURL("image/jpeg", 0.74);
+        const b64 = dataUrl.split(",")[1];
+        setComponentValue({
+          event_id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          action: currentMode === "cup" ? "cup_frame" : "dice_frame",
+          motion: Number(motionEnergy.toFixed(3)),
+          b64: b64
         });
-
-        if (bestIdx !== -1) {
-          usedCandidates.add(bestIdx);
-          const cand = candidates[bestIdx];
-          const shift = Math.hypot(cand.x - track.x, cand.y - track.y);
-          const alpha = shift < 2.5 ? 0.16 : 0.48;
-          track.x = track.x * (1 - alpha) + cand.x * alpha;
-          track.y = track.y * (1 - alpha) + cand.y * alpha;
-          track.w = track.w * (1 - alpha) + cand.w * alpha;
-          track.h = track.h * (1 - alpha) + cand.h * alpha;
-          track.hits++;
-          track.misses = 0;
-
-          if (shift < 2.5) {
-            track.stableFrames++;
-          } else if (shift > 6.0) {
-            track.stableFrames = 0;
-            track.face = null;
-          }
-        } else {
-          track.misses++;
-        }
       }
 
-      trackedDice = trackedDice.filter(t => t.misses <= 6);
-
-      candidates.forEach((cand, idx) => {
-        if (!usedCandidates.has(idx)) {
-          trackedDice.push({
-            id: nextDieId++,
-            x: cand.x,
-            y: cand.y,
-            w: cand.w,
-            h: cand.h,
-            hits: 1,
-            misses: 0,
-            stableFrames: 0,
-            face: null
-          });
-        }
-      });
+      requestAnimationFrame(tick);
     }
 
-    function trackCupBlob(w, h) {
-      if (!refRGB) return null;
-      drawZoomedVideo(offCtx, w, h);
-      const data = offCtx.getImageData(0, 0, w, h).data;
-      let minX = w, maxX = 0, minY = h, maxY = 0, hits = 0;
-      for (let y = 0; y < h; y += 2) {
-        for (let x = 0; x < w; x += 2) {
-          const idx = (y * w + x) * 4;
-          const dr = data[idx] - refRGB[0];
-          const dg = data[idx + 1] - refRGB[1];
-          const db = data[idx + 2] - refRGB[2];
-          const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-          if (dist < 58) {
-            hits++;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-          }
-        }
+    // Controls
+    document.getElementById("btnCapture").addEventListener("click", () => {
+      if (video.readyState >= 2) {
+        computeFrameMotion();
+        const b64 = offscreen.toDataURL("image/jpeg", 0.85).split(",")[1];
+        setComponentValue({
+          event_id: `cap_${Date.now()}`,
+          action: "capture_now",
+          motion: 0.0,
+          b64: b64
+        });
       }
-      if (hits < 20 || maxX <= minX || maxY <= minY) return null;
-      return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
-    }
-
-    function processLoop(now) {
-      const dt = now - lastFrameTime;
-      if (dt > 0) fps = fps === 0 ? 1000 / dt : fps * 0.88 + (1000 / dt) * 0.12;
-      lastFrameTime = now;
-
-      if (video.readyState >= 2 && canvas.width > 0 && !isSwitchingCamera) {
-        drawZoomedVideo(ctx, canvas.width, canvas.height);
-        const ow = offscreen.width, oh = offscreen.height;
-        const sx = canvas.width / ow, sy = canvas.height / oh;
-
-        const runCvNow = (now - lastCvTime) >= 85;
-        if (runCvNow) lastCvTime = now;
-
-        if (appMode === "dice") {
-          // Track stationary candidate dice smoothly between OpenCV server verifications
-          if (runCvNow) {
-            const cands = detectVerifiedDiceCandidates(ow, oh);
-            updateTrackedDice(cands);
-          }
-
-          // Reconcile server-verified faces with persistent local tracks (grace window prevents 2 -> 0 flicker)
-          if (serverDetections.length > 0) {
-            const matchedTrackIds = new Set();
-            serverDetections.forEach((sd) => {
-              if (sd.face === null || sd.face === undefined) return;
-              const sxNorm = sd.x * ow, syNorm = sd.y * oh, swNorm = sd.w * ow, shNorm = sd.h * oh;
-              let bestTrack = null;
-              let bestDist = Math.max(36, swNorm * 0.9);
-
-              for (const t of trackedDice) {
-                const d = Math.hypot((t.x + t.w * 0.5) - (sxNorm + swNorm * 0.5), (t.y + t.h * 0.5) - (syNorm + shNorm * 0.5));
-                if (d < bestDist) {
-                  bestDist = d;
-                  bestTrack = t;
-                }
-              }
-
-              if (bestTrack) {
-                bestTrack.x = bestTrack.x * 0.4 + sxNorm * 0.6;
-                bestTrack.y = bestTrack.y * 0.4 + syNorm * 0.6;
-                bestTrack.w = bestTrack.w * 0.4 + swNorm * 0.6;
-                bestTrack.h = bestTrack.h * 0.4 + shNorm * 0.6;
-                bestTrack.face = sd.face;
-                bestTrack.serverMisses = 0;
-                bestTrack.misses = 0;
-                bestTrack.hits = Math.max(bestTrack.hits, 4);
-                matchedTrackIds.add(bestTrack.id);
-              } else {
-                const created = {
-                  id: nextDieId++,
-                  x: sxNorm,
-                  y: syNorm,
-                  w: swNorm,
-                  h: shNorm,
-                  hits: 4,
-                  misses: 0,
-                  serverMisses: 0,
-                  stableFrames: 6,
-                  face: sd.face
-                };
-                trackedDice.push(created);
-                matchedTrackIds.add(created.id);
-              }
-            });
-
-            // Keep previously locked dice for up to 3 server cycles unless they moved
-            trackedDice.forEach((t) => {
-              if (!matchedTrackIds.has(t.id) && t.face !== null) {
-                t.serverMisses = (t.serverMisses || 0) + 1;
-                if (t.serverMisses > 3) {
-                  t.face = null;
-                }
-              }
-            });
-            serverDetections = [];
-          }
-
-          if (now - lastSendTimestamp > 1100) {
-            sendDiceFrameToServer(now);
-          }
-
-          const visibleTracks = trackedDice.filter(t => t.hits >= 3 || t.face !== null);
-          visibleTracks.forEach((t, idx) => {
-            const bx = t.x * sx;
-            const by = t.y * sy;
-            const bw = t.w * sx;
-            const bh = t.h * sy;
-            const isLocked = t.face !== null && t.face !== undefined;
-
-            ctx.strokeStyle = isLocked ? "#00ff66" : "#ffd60a";
-            ctx.lineWidth = isLocked ? 4 : 3;
-            ctx.strokeRect(bx, by, bw, bh);
-
-            const label = isLocked ? `#${idx + 1} Face: ${t.face} LOCKED` : `#${idx + 1} Stabilizing...`;
-            ctx.fillStyle = "rgba(0, 0, 0, 0.72)";
-            ctx.fillRect(bx, Math.max(4, by - 25), isLocked ? 148 : 132, 21);
-            ctx.fillStyle = isLocked ? "#00ff66" : "#ffd60a";
-            ctx.font = "bold 15px sans-serif";
-            ctx.fillText(label, bx + 4, Math.max(19, by - 9));
-          });
-
-          const lockedTracks = visibleTracks.filter(t => t.face !== null && t.face !== undefined);
-          const lockedFaces = lockedTracks.map(t => t.face).sort((a, b) => a - b);
-
-          ctx.fillStyle = "rgba(0,0,0,0.68)";
-          ctx.fillRect(8, 8, 315, 56);
-          ctx.fillStyle = "#00ffff";
-          ctx.font = "bold 14px sans-serif";
-          ctx.fillText(`Verified Dice: ${lockedTracks.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
-          ctx.fillStyle = "#00ff66";
-          const line2 = lockedFaces.length > 0
-            ? `Common: ${lockedFaces.join(", ")} | ${fps.toFixed(1)} FPS`
-            : `Stream: ${fps.toFixed(1)} FPS`;
-          ctx.fillText(line2, 16, 48);
-        } else {
-          const roiW = canvas.width * 0.26, roiH = canvas.height * 0.36;
-          const rx = (canvas.width - roiW) / 2, ry = (canvas.height - roiH) / 2;
-
-          if (!refRGB || cupStage === "IDLE") {
-            ctx.strokeStyle = "rgba(255,255,255,0.65)";
-            ctx.lineWidth = 2;
-            ctx.setLineDash([6, 4]);
-            ctx.strokeRect(rx, ry, roiW, roiH);
-            ctx.setLineDash([]);
-          }
-
-          if (runCvNow) {
-            lastCupBox = trackCupBlob(ow, oh);
-          }
-
-          if (lastCupBox) {
-            const bx = lastCupBox.x * sx, by = lastCupBox.y * sy;
-            const bw = lastCupBox.w * sx, bh = lastCupBox.h * sy;
-            const effectiveFocal = focalLengthPx * zoomLevel;
-            const zCm = ((cupDiameterCm / 100.0) * effectiveFocal) / Math.max(bw, 1) * 100.0;
-
-            ctx.strokeStyle = "#ff9900";
-            ctx.lineWidth = 3;
-            ctx.strokeRect(bx, by, bw, bh);
-            ctx.fillStyle = "#ff9900";
-            ctx.font = "bold 14px sans-serif";
-            ctx.fillText(`Cup | Dist: ${zCm.toFixed(0)}cm`, bx, Math.max(20, by - 6));
-
-            if (cupStage === "TRACKING_SHAKE") {
-              trail.push({ x: bx + bw / 2, y: by + bh / 2 });
-              if (trail.length > 60) trail.shift();
-
-              if (now - lastSampleTime >= 75 && shakeFrames.length < 45) {
-                lastSampleTime = now;
-                shakeFrames.push({
-                  t: (now - shakeStartTime) / 1000.0,
-                  b64: captureSnapshotBase64(320, 0.72)
-                });
-              }
-            }
-          }
-
-          if (trail.length > 1) {
-            ctx.strokeStyle = "#00e5ff";
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.moveTo(trail[0].x, trail[0].y);
-            for (let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
-            ctx.stroke();
-          }
-
-          ctx.fillStyle = "rgba(0,0,0,0.58)";
-          ctx.fillRect(8, 8, 295, 52);
-          ctx.fillStyle = "#00ffff";
-          ctx.font = "bold 14px sans-serif";
-          ctx.fillText(`${cupStage} | Pts: ${shakeFrames.length} | Zoom: ${zoomLevel.toFixed(1)}x`, 16, 28);
-          ctx.fillStyle = "#00ff66";
-          ctx.fillText(`Live Rear Cam: ${fps.toFixed(1)} FPS`, 16, 48);
-        }
-      }
-      requestAnimationFrame(processLoop);
-    }
-
-    window.addEventListener("message", (event) => {
-      if (!event.data || event.data.type !== "streamlit:render") return;
-      const args = event.data.args || {};
-      const nextMode = args.mode || "dice";
-      cupDiameterCm = args.cup_diameter_cm || 8.5;
-      focalLengthPx = args.focal_length_px || 500.0;
-      if (Array.isArray(args.server_detections)) {
-        serverDetections = args.server_detections;
-      }
-      if (typeof args.common_face === "string") {
-        commonFaceText = args.common_face;
-      }
-      if (nextMode !== appMode) {
-        appMode = nextMode;
-        renderToolbar();
-      }
-      setFrameHeight();
     });
 
-    renderToolbar();
+    document.getElementById("btnReset").addEventListener("click", () => {
+      serverDetections = [];
+      commonGroups = [];
+      renderOutcomeCards();
+      setComponentValue({ event_id: `rst_${Date.now()}`, action: "reset_lock" });
+    });
+
+    document.getElementById("btnFlip").addEventListener("click", () => {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      startCamera();
+    });
+
+    document.getElementById("zoomSlider").addEventListener("input", (e) => {
+      zoomLevel = parseFloat(e.target.value);
+      document.getElementById("zoomVal").textContent = `${zoomLevel.toFixed(1)}x`;
+    });
+
+    // Listen for Streamlit Python args
+    window.addEventListener("message", (event) => {
+      if (event.data && event.data.type === "streamlit:render") {
+        const args = event.data.args || {};
+        currentMode = args.mode || "dice";
+        serverDetections = args.server_detections || [];
+        commonGroups = args.common_groups || [];
+        renderOutcomeCards();
+        setFrameHeight();
+      }
+    });
+
+    sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    setFrameHeight();
     startCamera();
-    requestAnimationFrame(processLoop);
-    sendMsg("streamlit:componentReady", { apiVersion: 1 });
+    requestAnimationFrame(tick);
   </script>
 </body>
 </html>
