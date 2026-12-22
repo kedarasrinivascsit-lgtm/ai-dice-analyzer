@@ -140,7 +140,21 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
             verified_boxes.append(box_tuple)
             cached_results[box_tuple] = res
 
-    tracker.update(verified_boxes, scene_occluded=scene_occluded)
+    try:
+        tracker.update(verified_boxes, scene_occluded=scene_occluded)
+    except TypeError:
+        # Upgrade legacy session-state tracker instance seamlessly
+        tracker = DiceTracker(
+            max_distance=110.0,
+            max_missing=16,
+            min_stable_frames=2,
+            consensus_window=9,
+        )
+        st.session_state.dice_tracker = tracker
+        try:
+            tracker.update(verified_boxes, scene_occluded=scene_occluded)
+        except TypeError:
+            tracker.update(verified_boxes)
 
     for tid, tinfo in list(tracker.tracks.items()):
         if tinfo["missing"] > 0 or tinfo.get("occluded"):
@@ -180,7 +194,6 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
         )
 
     return summary, norm_dets
-
 
 def render_dice_analysis_panel(summary):
     st.markdown("### 📊 Detection Summary")
