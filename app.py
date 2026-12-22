@@ -121,8 +121,24 @@ def run_monte_carlo_1800(num_dice=2, motion_energy=0.25):
 
 def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occluded=False):
     h, w = bgr_frame.shape[:2]
-    boxes = detect_dice_in_frame(bgr_frame)
-    tracker.update(boxes, scene_occluded=scene_occluded)
+    raw_boxes = detect_dice_in_frame(bgr_frame)
+
+    # Filter candidate boxes through die-face verifier so clutter never spawns fake IDs
+    verified_boxes = []
+    box_results = {}
+    for idx, (bx, by, bw, bh) in enumerate(raw_boxes):
+        x1, y1 = max(0, bx), max(0, by)
+        x2, y2 = min(w, bx + bw), min(h, by + bh)
+        if x2 - x1 < 14 or y2 - y1 < 14:
+            continue
+        crop = bgr_frame[y1:y2, x1:x2]
+        res = recognize_face(crop)
+        if res["status"] == "VALIDATED" and res["face"] is not None:
+            box_tuple = (bx, by, bw, bh)
+            verified_boxes.append(box_tuple)
+            box_results[box_tuple] = res
+
+    tracker.update(verified_boxes, scene_occluded=scene_occluded)
 
     for tid, tinfo in list(tracker.tracks.items()):
         if tinfo["missing"] > 0 or tinfo.get("occluded"):
@@ -130,14 +146,14 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
         bx, by, bw, bh = tinfo["box"]
         x1, y1 = max(0, bx), max(0, by)
         x2, y2 = min(w, bx + bw), min(h, by + bh)
-        if x2 - x1 < 12 or y2 - y1 < 12:
+        if x2 - x1 < 14 or y2 - y1 < 14:
             continue
 
         crop = bgr_frame[y1:y2, x1:x2]
         res = recognize_face(crop)
         tracker.record_face(tid, res["face"], res["confidence"])
 
-        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.62:
+        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.60:
             tinfo["locked_face"] = int(res["face"])
             tinfo["confidence"] = round(float(res["confidence"]), 3)
             tinfo["status"] = "VERIFIED"

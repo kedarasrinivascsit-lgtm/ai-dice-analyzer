@@ -31,12 +31,11 @@ def _non_max_suppression(boxes, scores, iou_thresh=0.42):
 
 
 def _split_touching_box(x, y, w, h):
-    """Splits 2:1 touching adjacent dice into two square sub-proposals."""
     ratio = w / float(max(h, 1))
-    if 1.72 <= ratio <= 2.45:
+    if 1.80 <= ratio <= 2.35:
         half_w = w // 2
         return [(x, y, half_w, h), (x + half_w, y, w - half_w, h)]
-    if 0.41 <= ratio <= 0.58:
+    if 0.42 <= ratio <= 0.56:
         half_h = h // 2
         return [(x, y, w, half_h), (x, y + half_h, w, h - half_h)]
     return [(x, y, w, h)]
@@ -45,27 +44,24 @@ def _split_touching_box(x, y, w, h):
 def detect_dice_in_frame(frame_bgr, max_candidates=60):
     """
     Phase 1 & 2 Multi-Dice Detector:
-    Combines luminance adaptive thresholding, CLAHE Otsu, and HSV chromatic
-    segmentation (blue, red, green, yellow, dark/white dice) with morphological
-    shadow detachment so all visible dice get tight bounding boxes simultaneously.
+    Detects white, black, blue, and colored dice via luminance + HSV masks,
+    filtering out circular coins, blank rectangles, hands, and cup rims.
     """
     if frame_bgr is None or frame_bgr.size == 0:
         return []
 
     fh, fw = frame_bgr.shape[:2]
     frame_area = float(fh * fw)
-    min_area = max(320.0, frame_area * 0.0014)
-    max_area = frame_area * 0.24
+    min_area = max(360.0, frame_area * 0.0016)
+    max_area = frame_area * 0.22
 
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(blurred)
 
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    # Colored dice mask (captures blue, cyan, red, green, yellow dice cleanly)
-    sat_mask = cv2.inRange(hsv, np.array([0, 48, 38]), np.array([180, 255, 255]))
-    # Specific blue/indigo dice boost (common in test sessions)
-    blue_mask = cv2.inRange(hsv, np.array([88, 42, 35]), np.array([142, 255, 255]))
+    sat_mask = cv2.inRange(hsv, np.array([0, 50, 40]), np.array([180, 255, 255]))
+    blue_mask = cv2.inRange(hsv, np.array([88, 45, 38]), np.array([142, 255, 255]))
 
     _, otsu_light = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, otsu_dark = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -96,23 +92,28 @@ def detect_dice_in_frame(frame_bgr, max_candidates=60):
             hull = cv2.convexHull(cnt)
             hull_area = max(cv2.contourArea(hull), 1.0)
             solidity = area / hull_area
-            # Reject irregular hands, fingers, and curved cup rims
-            if solidity < 0.76:
+            # Reject circular coins (~0.785), fingers, and curved cup rims
+            if solidity < 0.85:
                 continue
 
             x, y, w, h = cv2.boundingRect(cnt)
-            if w < 18 or h < 18:
+            if w < 20 or h < 20:
                 continue
 
             for sx, sy, sw, sh in _split_touching_box(x, y, w, h):
                 aspect = sw / float(max(sh, 1))
-                if not (0.55 <= aspect <= 1.82):
+                if not (0.64 <= aspect <= 1.56):
                     continue
                 if sw * sh < min_area or sw * sh > max_area:
                     continue
 
-                pad_x = max(2, int(sw * 0.06))
-                pad_y = max(2, int(sh * 0.06))
+                # Require internal pip contrast (rejects blank solid rectangles/surfaces)
+                roi_gray = gray[sy : sy + sh, sx : sx + sw]
+                if roi_gray.size == 0 or float(np.std(roi_gray)) < 16.0:
+                    continue
+
+                pad_x = max(2, int(sw * 0.05))
+                pad_y = max(2, int(sh * 0.05))
                 bx = max(0, sx - pad_x)
                 by = max(0, sy - pad_y)
                 bw = min(fw - bx, sw + 2 * pad_x)
