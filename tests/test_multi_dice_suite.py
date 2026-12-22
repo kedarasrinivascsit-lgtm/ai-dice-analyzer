@@ -46,19 +46,33 @@ def _draw_die(canvas, cx, cy, size, face_val, angle_deg=0.0, is_blue=True):
 
 
 def _run_frames(scene, num_frames=3):
+    """Mirrors app.py's exact pipeline: detect proposals -> verify die face -> track -> record."""
+    h, w = scene.shape[:2]
     tracker = DiceTracker(min_stable_frames=1, consensus_window=6)
     for _ in range(num_frames):
-        boxes = detect_dice_in_frame(scene)
-        tracker.update(boxes)
+        raw_boxes = detect_dice_in_frame(scene)
+        verified_boxes = []
+        for bx, by, bw, bh in raw_boxes:
+            x1, y1 = max(0, bx), max(0, by)
+            x2, y2 = min(w, bx + bw), min(h, by + bh)
+            if x2 - x1 < 14 or y2 - y1 < 14:
+                continue
+            res = recognize_face(scene[y1:y2, x1:x2])
+            if res["status"] == "VALIDATED" and res["face"] is not None:
+                verified_boxes.append((bx, by, bw, bh))
+
+        tracker.update(verified_boxes)
         for tid, tinfo in tracker.tracks.items():
-            x, y, w, h = tinfo["box"]
-            res = recognize_face(scene[y : y + h, x : x + w])
+            if tinfo["missing"] > 0:
+                continue
+            x, y, bw, bh = tinfo["box"]
+            res = recognize_face(scene[y : y + bh, x : x + bw])
             tracker.record_face(tid, res["face"], res["confidence"])
     return tracker
 
 
 def test_counts_1_to_10_and_grouping():
-    # 1. Ten dice simultaneous test (4x3, 3x5, 2x2, 1x6)
+    # 1. Ten dice simultaneous test (4x3, 3x5, 2x2, 1x6) + non-die clutter
     scene = np.full((720, 960, 3), 222, np.uint8)
     specs = [
         (120, 120, 3, 0.0), (300, 120, 5, 18.0), (480, 120, 3, -22.0), (660, 120, 2, 0.0), (840, 120, 5, 12.0),
@@ -67,7 +81,7 @@ def test_counts_1_to_10_and_grouping():
     for cx, cy, fval, ang in specs:
         _draw_die(scene, cx, cy, size=88, face_val=fval, angle_deg=ang, is_blue=True)
 
-    # Add non-die clutter (coins, lines, random off-grid dots)
+    # Non-die clutter (coins, bars, off-grid dots)
     cv2.circle(scene, (200, 580), 34, (140, 140, 140), -1)
     cv2.rectangle(scene, (400, 540), (540, 610), (60, 60, 60), -1)
     cv2.circle(scene, (420, 560), 6, (240, 240, 240), -1)
@@ -82,17 +96,24 @@ def test_counts_1_to_10_and_grouping():
     by_pip = {g["pip_count"]: g["total_matching"] for g in summary["common_groups"]}
     assert by_pip == {3: 4, 5: 3, 2: 2, 6: 1}, f"Unexpected groups: {by_pip}"
 
-    # 2. Simulate re-roll (all dice shifted and changed to identical face 4)
+    # 2. Simulate re-roll (5 dice shifted and changed to identical face 4; other 5 removed)
     reroll = np.full((720, 960, 3), 222, np.uint8)
-    for idx, (cx, cy, _, _) in enumerate(specs[:5]):
+    for cx, cy, _, _ in specs[:5]:
         _draw_die(reroll, cx + 45, cy + 40, size=88, face_val=4, angle_deg=10.0, is_blue=True)
 
-    tracker.update(detect_dice_in_frame(reroll))
-    for _ in range(3):
-        tracker.update(detect_dice_in_frame(reroll))
+    # Run 6 frames so removed dice exceed missing <= 3 threshold and age out cleanly
+    for _ in range(6):
+        raw_boxes = detect_dice_in_frame(reroll)
+        verified_boxes = [
+            b for b in raw_boxes
+            if recognize_face(reroll[b[1] : b[1] + b[3], b[0] : b[0] + b[2]])["status"] == "VALIDATED"
+        ]
+        tracker.update(verified_boxes)
         for tid, tinfo in tracker.tracks.items():
-            x, y, w, h = tinfo["box"]
-            res = recognize_face(reroll[y : y + h, x : x + w])
+            if tinfo["missing"] > 0:
+                continue
+            x, y, bw, bh = tinfo["box"]
+            res = recognize_face(reroll[y : y + bh, x : x + bw])
             tracker.record_face(tid, res["face"], res["confidence"])
 
     reroll_summary = tracker.get_summary()

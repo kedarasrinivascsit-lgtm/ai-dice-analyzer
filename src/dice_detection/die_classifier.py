@@ -36,14 +36,19 @@ GRID_CENTERS = np.array(
 
 
 def _order_quad_points(pts):
-    rect = np.zeros((4, 2), dtype=np.float32)
-    s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]
-    rect[2] = pts[np.argmax(s)]
-    diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]
-    rect[3] = pts[np.argmax(diff)]
-    return rect
+    """
+    Orders 4 quad vertices clockwise starting from top-left using centroid angle,
+    preventing duplicate vertex assignment on 22.5-degree rotated squares.
+    """
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    center = np.mean(pts, axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    # Clockwise order starting from top-left (-pi to +pi)
+    order = np.argsort(angles)
+    ordered = pts[order]
+    # Rotate list so vertex with smallest (x + y) is index 0 (top-left)
+    tl_idx = int(np.argmin(ordered.sum(axis=1)))
+    return np.roll(ordered, -tl_idx, axis=0)
 
 
 def rectify_top_face(crop_bgr):
@@ -62,17 +67,27 @@ def rectify_top_face(crop_bgr):
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    p75 = float(np.percentile(blurred, 75))
-    p25 = float(np.percentile(blurred, 25))
-    p50 = float(np.percentile(blurred, 50))
-    is_light_die = abs(p75 - p50) <= abs(p25 - p50)
+    # Sample outer border vs center to reliably separate die body from background
+    border_vals = np.concatenate([blurred[0, :], blurred[-1, :], blurred[:, 0], blurred[:, -1]])
+    center_patch = blurred[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
+    bg_lum = float(np.median(border_vals))
+    fg_lum = float(np.median(center_patch))
 
-    if is_light_die:
-        thresh_val = max(35, p75 - 26.0)
-        _, face_mask = cv2.threshold(blurred, thresh_val, 255, cv2.THRESH_BINARY)
+    if abs(fg_lum - bg_lum) >= 18.0:
+        mid_thresh = (fg_lum + bg_lum) * 0.5
+        if fg_lum > bg_lum:
+            _, face_mask = cv2.threshold(blurred, mid_thresh, 255, cv2.THRESH_BINARY)
+        else:
+            _, face_mask = cv2.threshold(blurred, mid_thresh, 255, cv2.THRESH_BINARY_INV)
     else:
-        thresh_val = min(220, p25 + 26.0)
-        _, face_mask = cv2.threshold(blurred, thresh_val, 255, cv2.THRESH_BINARY_INV)
+        p75 = float(np.percentile(blurred, 75))
+        p25 = float(np.percentile(blurred, 25))
+        p50 = float(np.percentile(blurred, 50))
+        is_light_die = abs(p75 - p50) <= abs(p25 - p50)
+        if is_light_die:
+            _, face_mask = cv2.threshold(blurred, max(35, p75 - 26.0), 255, cv2.THRESH_BINARY)
+        else:
+            _, face_mask = cv2.threshold(blurred, min(220, p25 + 26.0), 255, cv2.THRESH_BINARY_INV)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_CLOSE, (5, 5))
     face_mask = cv2.morphologyEx(face_mask, cv2.MORPH_CLOSE, kernel)
@@ -81,18 +96,7 @@ def rectify_top_face(crop_bgr):
     if contours:
         largest = max(contours, key=cv2.contourArea)
         area_ratio = cv2.contourArea(largest) / float(w * h)
-        if 0.35 <= area_ratio <= 0.94:
-            peri = cv2.arcLength(largest, True)
-            approx = cv2.approxPolyDP(largest, 0.045 * peri, True)
-            if len(approx) == 4 and cv2.isContourConvex(approx):
-                src_pts = _order_quad_points(approx.reshape(4, 2).astype(np.float32))
-                dst_pts = np.array(
-                    [[0, 0], [RECT_SIZE - 1, 0], [RECT_SIZE - 1, RECT_SIZE - 1], [0, RECT_SIZE - 1]],
-                    dtype=np.float32,
-                )
-                M = cv2.getPerspectiveTransform(src_pts, dst_pts)
-                return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
-
+        if 0.32 <= area_ratio <= 0.96:
             rect_box = cv2.minAreaRect(largest)
             box_w, box_h = rect_box[1]
             if box_w >= 12 and box_h >= 12 and 0.62 <= (box_w / float(box_h)) <= 1.60:
@@ -273,24 +277,19 @@ def match_canonical_3x3_grid(pips):
 
 
 def _score_die_face_body(rect_bgr, pips, snap_err):
-    """
-    Fast, deterministic <2ms die-face body verifier:
-    Validates uniform die body tone, clean border ring, and canonical 3x3 pip layout,
-    rejecting fingers, hands, metallic cups, and textured background clutter.
-    """
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    core_gray = gray[14 : RECT_SIZE - 14, 14 : RECT_SIZE - 14]
+    core_gray = gray[16 : RECT_SIZE - 16, 16 : RECT_SIZE - 16]
     p25, p50, p75 = np.percentile(core_gray, [25, 50, 75])
     body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
     uniform_ratio = float(np.mean(np.abs(core_gray - body_tone) <= 38.0))
 
     ring_mask = np.zeros((RECT_SIZE, RECT_SIZE), dtype=bool)
-    ring_mask[10 : RECT_SIZE - 10, 10 : RECT_SIZE - 10] = True
-    ring_mask[20 : RECT_SIZE - 20, 20 : RECT_SIZE - 20] = False
+    ring_mask[12 : RECT_SIZE - 12, 12 : RECT_SIZE - 12] = True
+    ring_mask[22 : RECT_SIZE - 22, 22 : RECT_SIZE - 22] = False
     border_uniform = float(np.mean(np.abs(gray[ring_mask] - body_tone) <= 42.0))
 
     mean_circ = float(np.mean([p["circ"] for p in pips])) if pips else 0.0
-    if uniform_ratio < 0.48 or border_uniform < 0.48 or mean_circ < 0.50 or snap_err > 0.18:
+    if uniform_ratio < 0.46 or border_uniform < 0.46 or mean_circ < 0.50 or snap_err > 0.18:
         return 0.0
 
     prob = (
