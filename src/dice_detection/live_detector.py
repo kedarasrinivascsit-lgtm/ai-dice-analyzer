@@ -111,6 +111,9 @@ def detect_dice_in_frame(frame_bgr, max_candidates=40):
     )
     chroma_u8 = np.clip(chroma * 2.0, 0, 255).astype(np.uint8)
     _, chroma_mask = cv2.threshold(chroma_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # Captures colored dice (blue, red, green, yellow, etc.) even inside dark containers
+    hsv_color_mask = cv2.inRange(hsv, (0, 55, 55), (179, 255, 255))
 
     lab_grad_mask = _perceptual_lab_gradient_mask(frame_bgr)
     adapt_light = cv2.adaptiveThreshold(
@@ -128,6 +131,7 @@ def detect_dice_in_frame(frame_bgr, max_candidates=40):
     raw_masks = [
         lab_grad_mask,
         chroma_mask,
+        hsv_color_mask,
         adapt_light,
         adapt_dark,
         otsu_light,

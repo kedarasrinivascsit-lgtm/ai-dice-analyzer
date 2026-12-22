@@ -207,7 +207,7 @@ class DiceTracker:
             t["is_moving"] = False
             t["stable_frames"] += 1
 
-    def record_face(self, tid, face, confidence=0.80):
+    def record_face(self, tid, face, confidence=0.72):
         if tid not in self.tracks:
             return face
 
@@ -245,8 +245,8 @@ class DiceTracker:
         mean_conf = float(np.mean([c for f, c in zip(t["face_history"], t["conf_history"]) if f == best_face]))
         majority_ratio = agree_count / float(max(total_obs, 1))
 
-        # Require strict majority agreement across frames (or >= 0.80 single-frame confidence)
-        if (agree_count >= 2 and majority_ratio >= 0.55) or (total_obs == 1 and mean_conf >= 0.80):
+        # Require strict majority agreement across frames (or >= 0.72 single-frame confidence)
+        if (agree_count >= 2 and majority_ratio >= 0.55) or (total_obs == 1 and mean_conf >= 0.72):
             t["locked_face"] = best_face
             t["confidence"] = round(mean_conf, 3)
             t["status"] = "VERIFIED"
