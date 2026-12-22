@@ -137,7 +137,7 @@ def detect_dice_in_frame(frame_bgr, max_candidates=40):
             if not (0.60 <= rot_aspect <= 1.65):
                 continue
             rectangularity = area / max(float(rw * rh), 1.0)
-            if rectangularity < 0.74:
+            if rectangularity < 0.82:
                 continue
 
             x, y, w, h = cv2.boundingRect(cnt)

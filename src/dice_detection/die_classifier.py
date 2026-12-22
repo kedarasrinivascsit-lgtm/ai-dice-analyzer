@@ -60,46 +60,58 @@ def rectify_top_face(crop_bgr):
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
 
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    blue_top = cv2.inRange(hsv, np.array([85, 35, 65]), np.array([145, 255, 255]))
+    local_light = cv2.adaptiveThreshold(
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, -5
+    )
+    blue_top_local = cv2.bitwise_and(blue_top, local_light)
+
     border_vals = np.concatenate([blurred[0, :], blurred[-1, :], blurred[:, 0], blurred[:, -1]])
     center_patch = blurred[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
     bg_lum = float(np.median(border_vals))
     fg_lum = float(np.median(center_patch))
-
     if abs(fg_lum - bg_lum) >= 14.0:
         mid_thresh = (fg_lum + bg_lum) * 0.5
-        if fg_lum > bg_lum:
-            _, face_mask = cv2.threshold(blurred, mid_thresh, 255, cv2.THRESH_BINARY)
-        else:
-            _, face_mask = cv2.threshold(blurred, mid_thresh, 255, cv2.THRESH_BINARY_INV)
+        thresh_mode = cv2.THRESH_BINARY if fg_lum > bg_lum else cv2.THRESH_BINARY_INV
+        luminance_mask = cv2.threshold(blurred, mid_thresh, 255, thresh_mode)[1]
     else:
-        p75 = float(np.percentile(blurred, 75))
-        p25 = float(np.percentile(blurred, 25))
-        p50 = float(np.percentile(blurred, 50))
+        p75, p25, p50 = np.percentile(blurred, [75, 25, 50])
         is_light_die = abs(p75 - p50) <= abs(p25 - p50)
-        if is_light_die:
-            _, face_mask = cv2.threshold(blurred, max(35, p75 - 24.0), 255, cv2.THRESH_BINARY)
-        else:
-            _, face_mask = cv2.threshold(blurred, min(220, p25 + 24.0), 255, cv2.THRESH_BINARY_INV)
+        thresh_mode = cv2.THRESH_BINARY if is_light_die else cv2.THRESH_BINARY_INV
+        thresh = max(35, p75 - 24.0) if is_light_die else min(220, p25 + 24.0)
+        luminance_mask = cv2.threshold(blurred, thresh, 255, thresh_mode)[1]
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    face_mask = cv2.morphologyEx(face_mask, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(face_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    masks = []
+    blue_area = float(np.count_nonzero(blue_top)) / float(w * h)
+    if 0.28 <= blue_area <= 0.96:
+        if float(np.count_nonzero(blue_top_local)) >= 0.25 * np.count_nonzero(blue_top):
+            masks.append(blue_top_local)
+        masks.append(blue_top)
+    masks.append(luminance_mask)
 
-    if contours:
+    for candidate_mask in masks:
+        face_mask = cv2.morphologyEx(candidate_mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(face_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
         largest = max(contours, key=cv2.contourArea)
         area_ratio = cv2.contourArea(largest) / float(w * h)
-        if 0.28 <= area_ratio <= 0.96:
-            rect_box = cv2.minAreaRect(largest)
-            box_w, box_h = rect_box[1]
-            if box_w >= 12 and box_h >= 12 and 0.55 <= (box_w / float(box_h)) <= 1.80:
-                box_pts = cv2.boxPoints(rect_box).astype(np.float32)
-                src_pts = _order_quad_points(box_pts)
-                dst_pts = np.array(
-                    [[0, 0], [RECT_SIZE - 1, 0], [RECT_SIZE - 1, RECT_SIZE - 1], [0, RECT_SIZE - 1]],
-                    dtype=np.float32,
-                )
-                M = cv2.getPerspectiveTransform(src_pts, dst_pts)
-                return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
+        if not 0.28 <= area_ratio <= 0.96:
+            continue
+        rect_box = cv2.minAreaRect(largest)
+        box_w, box_h = rect_box[1]
+        if box_w < 12 or box_h < 12 or not 0.55 <= (box_w / float(box_h)) <= 1.80:
+            continue
+        box_pts = cv2.boxPoints(rect_box).astype(np.float32)
+        src_pts = _order_quad_points(box_pts)
+        dst_pts = np.array(
+            [[0, 0], [RECT_SIZE - 1, 0], [RECT_SIZE - 1, RECT_SIZE - 1], [0, RECT_SIZE - 1]],
+            dtype=np.float32,
+        )
+        M = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
 
     ix, iy = max(1, int(w * 0.06)), max(1, int(h * 0.06))
     trimmed = crop_bgr[iy : h - iy, ix : w - ix]

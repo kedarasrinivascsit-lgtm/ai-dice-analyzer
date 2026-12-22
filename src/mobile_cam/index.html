@@ -303,10 +303,8 @@
     // Ensure parent iframe allows camera access when same-origin
     try {
       if (window.frameElement) {
-        const curAllow = window.frameElement.getAttribute("allow") || "";
-        if (!curAllow.includes("camera")) {
-          window.frameElement.setAttribute("allow", "camera; microphone; fullscreen; autoplay");
-        }
+        window.frameElement.setAttribute("allow", "camera; microphone; fullscreen; autoplay");
+        window.frameElement.style.minHeight = "490px";
       }
     } catch (e) {}
 
@@ -797,8 +795,7 @@
       drawCameraOverlay();
       update3DTwin(nowMs);
 
-      const canSend = !awaitingReply || (nowMs - lastSendMs >= 900);
-      if (video.readyState >= 2 && canSend && (nowMs - lastSendMs >= 160)) {
+      if (video.readyState >= 2 && !awaitingReply && (nowMs - lastSendMs >= 160)) {
         lastSendMs = nowMs;
         awaitingReply = true;
         const dataUrl = offscreen.toDataURL("image/jpeg", 0.85);
@@ -820,7 +817,7 @@
     });
 
     document.getElementById("btnCapture").addEventListener("click", () => {
-      if (video.readyState >= 2) {
+      if (video.readyState >= 2 && !awaitingReply) {
         analyzeFrameTelemetry();
         awaitingReply = true;
         lastSendMs = performance.now();

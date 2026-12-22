@@ -13,7 +13,7 @@ def _draw_die(canvas, cx, cy, size, face_val, angle_deg=0.0, is_blue=True):
     half = size // 2
     x0, y0 = size - half, size - half
 
-    body_col = (25, 75, 195) if is_blue else (238, 238, 238)
+    body_col = (195, 75, 25) if is_blue else (238, 238, 238)
     pip_col = (245, 245, 245) if is_blue else (25, 25, 25)
 
     cv2.rectangle(patch, (x0, y0), (x0 + size, y0 + size), body_col, -1)
@@ -123,5 +123,38 @@ def test_counts_1_to_10_and_grouping():
     print("ALL PHASE 3-8 TESTS PASSED:", summary["common_groups"], "-> Reroll:", reroll_summary["common_groups"])
 
 
+def test_blue_dice_in_dark_metallic_container():
+    scene = np.full((480, 640, 3), (18, 20, 24), np.uint8)
+    cv2.ellipse(scene, (320, 240), (278, 205), 0, 0, 360, (112, 118, 124), -1)
+    cv2.ellipse(scene, (320, 240), (250, 178), 0, 0, 360, (31, 34, 39), -1)
+    cv2.ellipse(scene, (320, 240), (263, 192), 0, 205, 335, (154, 160, 166), 5)
+    _draw_die(scene, 250, 240, size=72, face_val=6, angle_deg=8.0, is_blue=True)
+    _draw_die(scene, 390, 240, size=72, face_val=3, angle_deg=-11.0, is_blue=True)
+
+    tracker = _run_frames(scene, num_frames=3)
+    summary = tracker.get_summary()
+    by_pip = {g["pip_count"]: g["total_matching"] for g in summary["common_groups"]}
+
+    assert summary["total_verified"] == 2, f"Expected two verified dice, got {summary}"
+    assert by_pip == {3: 1, 6: 1}, f"Unexpected container-scene pip groups: {by_pip}"
+
+    original_faces = {
+        die["id"]: die["pip_count"] for die in summary["individual_dice"]
+    }
+    original_boxes = [die["box"] for die in summary["individual_dice"]]
+    tracker.update([], scene_occluded=True)
+    assert {
+        die_id: track["locked_face"] for die_id, track in tracker.tracks.items()
+    } == original_faces
+    tracker.update(original_boxes)
+    resumed = tracker.get_summary()
+    assert resumed["total_verified"] == 2, f"Occlusion lost verified tracks: {resumed}"
+    assert {
+        die["id"]: die["pip_count"] for die in resumed["individual_dice"]
+    } == original_faces
+    print("METALLIC CONTAINER TEST PASSED:", by_pip)
+
+
 if __name__ == "__main__":
     test_counts_1_to_10_and_grouping()
+    test_blue_dice_in_dark_metallic_container()

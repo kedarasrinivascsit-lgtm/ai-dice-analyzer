@@ -69,7 +69,7 @@ def mobile_cam(
     )
 
 
-if "dice_tracker" not in st.session_state:
+if "dice_tracker" not in st.session_state or type(st.session_state.dice_tracker) is not DiceTracker:
     st.session_state.dice_tracker = DiceTracker(
         max_distance=115.0,
         max_missing=18,
@@ -137,19 +137,16 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, occlusion_sc
         crop = bgr_frame[y1:y2, x1:x2]
         res = recognize_face(crop)
         box_tuple = (bx, by, bw, bh)
+        cached_results[box_tuple] = res
         if res["status"] == "VALIDATED" and res["face"] is not None:
             active_boxes.append(box_tuple)
-            cached_results[box_tuple] = res
         elif force_instant_lock is False and res.get("confidence", 0.0) >= 0.35:
             active_boxes.append(box_tuple)
-            cached_results[box_tuple] = res
 
-    # Only declare cup occlusion when NO dice are visible AND metallic/dark cover fills >62% of frame
-    true_occluded = (len(active_boxes) == 0) and (float(occlusion_score) > 0.62)
+    # Only declare cup occlusion when no candidates are visible and metallic/dark cover exceeds 62%
+    true_occluded = (len(raw_boxes) == 0) and (float(occlusion_score) > 0.62)
 
-    try:
-        tracker.update(active_boxes, scene_occluded=true_occluded)
-    except TypeError:
+    if type(tracker) is not DiceTracker:
         tracker = DiceTracker(
             max_distance=115.0,
             max_missing=18,
@@ -157,20 +154,14 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, occlusion_sc
             consensus_window=9,
         )
         st.session_state.dice_tracker = tracker
-        tracker.update(active_boxes, scene_occluded=true_occluded)
+    tracker.update(active_boxes, scene_occluded=true_occluded)
 
     for tid, tinfo in list(tracker.tracks.items()):
         if tinfo["missing"] > 0 or tinfo.get("occluded"):
             continue
-        tbox = tinfo["box"]
-        res = cached_results.get(tbox)
+        res = cached_results.get(tinfo.get("detection_box"))
         if res is None:
-            bx, by, bw, bh = tbox
-            x1, y1 = max(0, bx), max(0, by)
-            x2, y2 = min(w, bx + bw), min(h, by + bh)
-            if x2 - x1 < 14 or y2 - y1 < 14:
-                continue
-            res = recognize_face(bgr_frame[y1:y2, x1:x2])
+            continue
 
         tracker.record_face(tid, res["face"], res["confidence"])
 
