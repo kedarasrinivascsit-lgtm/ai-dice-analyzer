@@ -801,7 +801,7 @@
       if (video.readyState >= 2 && canSend && (nowMs - lastSendMs >= 160)) {
         lastSendMs = nowMs;
         awaitingReply = true;
-        const dataUrl = offscreen.toDataURL("image/jpeg", 0.72);
+        const dataUrl = offscreen.toDataURL("image/jpeg", 0.85);
         const b64 = dataUrl.split(",")[1];
         setComponentValue({
           event_id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,

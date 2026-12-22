@@ -199,7 +199,7 @@ class DiceTracker:
 
         # Only clear consensus history on genuine roll/reposition (>55% of die width)
         # or right after cup occlusion lifts—never on minor handheld camera jitter
-        reposition_thresh = max(22.0, max(dw, dh) * 0.55)
+        reposition_thresh = max(28.0, max(dw, dh) * 0.65)
         if shift > reposition_thresh or was_occluded:
             t["is_moving"] = True
             t["stable_frames"] = 0
