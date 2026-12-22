@@ -1,701 +1,167 @@
 import cv2
 import numpy as np
-import time
-from collections import Counter, deque
-from pathlib import Path
-from .face_recognizer import recognize_face
 
 
-DEBUG_DIR = Path(__file__).resolve().parents[2] / "results" / "live_detector_debug"
+def _non_max_suppression(boxes, scores, iou_thresh=0.30):
+    if not boxes:
+        return []
+    b = np.array(boxes, dtype=np.float32)
+    s = np.array(scores, dtype=np.float32)
+    x1, y1 = b[:, 0], b[:, 1]
+    x2, y2 = b[:, 0] + b[:, 2], b[:, 1] + b[:, 3]
+    cx, cy = b[:, 0] + b[:, 2] * 0.5, b[:, 1] + b[:, 3] * 0.5
+    areas = b[:, 2] * b[:, 3]
 
-DEBUG_ENABLED = True
-DEBUG_INTERVAL = 2.0
+    # Reject container-sized super-boxes that enclose 2+ smaller die candidates
+    valid_mask = np.ones(len(boxes), dtype=bool)
+    for i in range(len(boxes)):
+        ix1 = np.maximum(x1[i], x1)
+        iy1 = np.maximum(y1[i], y1)
+        ix2 = np.minimum(x2[i], x2)
+        iy2 = np.minimum(y2[i], y2)
+        inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+        child_cov = inter / np.maximum(areas, 1.0)
+        if np.sum((child_cov > 0.65) & (areas < areas[i] * 0.65)) >= 2:
+            valid_mask[i] = False
 
-_last_debug_time = 0.0
+    keep_indices = np.where(valid_mask)[0]
+    if keep_indices.size == 0:
+        keep_indices = np.arange(len(boxes))
+
+    order = keep_indices[s[keep_indices].argsort()[::-1]]
+    keep = []
+
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(tuple(int(v) for v in boxes[i]))
+        rest = order[1:]
+        if rest.size == 0:
+            break
+
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+
+        w = np.maximum(0.0, xx2 - xx1)
+        h = np.maximum(0.0, yy2 - yy1)
+        inter = w * h
+        union = areas[i] + areas[rest] - inter
+        iou = inter / np.maximum(union, 1.0)
+        contain = inter / np.maximum(np.minimum(areas[i], areas[rest]), 1.0)
+
+        center_dist = np.hypot(cx[i] - cx[rest], cy[i] - cy[rest])
+        max_span = np.maximum(np.maximum(b[i, 2], b[i, 3]), np.maximum(b[rest, 2], b[rest, 3]))
+        same_center = center_dist < (0.48 * max_span)
+
+        order = rest[(iou <= iou_thresh) & (contain <= 0.48) & (~same_center)]
+
+    return keep
 
 
-def compute_iou(box_a, box_b):
-    ax, ay, aw, ah = box_a
-    bx, by, bw, bh = box_b
-
-    ix1 = max(ax, bx)
-    iy1 = max(ay, by)
-    ix2 = min(ax + aw, bx + bw)
-    iy2 = min(ay + ah, by + bh)
-
-    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-    union = aw * ah + bw * bh - inter
-    return inter / max(union, 1)
-
-
-def non_max_suppression(detections, threshold=0.45):
-
-    if not detections:
+def detect_dice_in_frame(frame_bgr, max_candidates=40):
+    """
+    Multi-Dice Detector tuned for real-world metallic trays/containers and
+    blue, colored, white, and black dice across oblique camera angles.
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
         return []
 
-    detections = sorted(
-        detections,
-        key=lambda box: box[2] * box[3],
-        reverse=True
+    fh, fw = frame_bgr.shape[:2]
+    frame_area = float(fh * fw)
+    min_area = max(320.0, frame_area * 0.0014)
+    # Cap single die area at 16% of frame so circular cups/containers are rejected
+    max_area = frame_area * 0.16
+
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8)).apply(blurred)
+
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # 1. Saturated colored dice (blue, red, green)
+    sat_mask = cv2.inRange(hsv, np.array([0, 42, 35]), np.array([180, 255, 255]))
+    # 2. Blue top-face isolation (brighter V than dark side faces inside containers)
+    blue_top_mask = cv2.inRange(hsv, np.array([85, 35, 65]), np.array([145, 255, 255]))
+    blue_full_mask = cv2.inRange(hsv, np.array([85, 35, 30]), np.array([145, 255, 255]))
+
+    # 3. Local adaptive luminance masks (immune to metallic container background histogram)
+    adapt_light = cv2.adaptiveThreshold(
+        clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 51, -7
     )
-
-    selected = []
-
-    while detections:
-
-        current = detections.pop(0)
-        selected.append(current)
-
-        x1, y1, w1, h1 = current
-
-        remaining = []
-
-        for box in detections:
-
-            x2, y2, w2, h2 = box
-
-            ix1 = max(x1, x2)
-            iy1 = max(y1, y2)
-
-            ix2 = min(x1 + w1, x2 + w2)
-            iy2 = min(y1 + h1, y2 + h2)
-
-            intersection = (
-                max(0, ix2 - ix1) *
-                max(0, iy2 - iy1)
-            )
-
-            union = (
-                w1 * h1 +
-                w2 * h2 -
-                intersection
-            )
-
-            iou = intersection / max(union, 1)
-
-            if iou < threshold:
-                remaining.append(box)
-
-        detections = remaining
-
-    return selected
-
-
-def detect_pip_centers(mask, min_area, max_area):
-
-    contours, _ = cv2.findContours(
-        mask,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
+    adapt_dark = cv2.adaptiveThreshold(
+        clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 51, 7
     )
+    _, otsu_light = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, otsu_dark = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-    centers = []
-    diagnostics = []
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
 
-    for contour in contours:
-
-        area = cv2.contourArea(contour)
-
-        if not min_area <= area <= max_area:
-            continue
-
-        perimeter = cv2.arcLength(
-            contour,
-            True
-        )
-
-        if perimeter <= 0:
-            continue
-
-        circularity = (
-            4.0 * np.pi * area /
-            (perimeter * perimeter)
-        )
-
-        x, y, w, h = cv2.boundingRect(contour)
-
-        ratio = w / float(max(h, 1))
-
-        diagnostics.append({
-            "area": round(area, 1),
-            "circularity": round(circularity, 3),
-            "width": w,
-            "height": h,
-            "ratio": round(ratio, 3)
-        })
-
-        if circularity < 0.50:
-            continue
-
-        if not 0.55 <= ratio <= 1.80:
-            continue
-
-        centers.append((
-            x + w / 2.0,
-            y + h / 2.0
-        ))
-
-    return centers, diagnostics
-
-
-def filter_interior_pips(mask, min_area, max_area):
-
-    h_m, w_m = mask.shape[:2]
-    margin = max(2, int(min(w_m, h_m) * 0.04))
-
-    interior = mask.copy()
-    interior[:margin, :] = 0
-    interior[-margin:, :] = 0
-    interior[:, :margin] = 0
-    interior[:, -margin:] = 0
-
-    return detect_pip_centers(
-        interior,
-        min_area,
-        max_area
-    )
-
-
-def remove_duplicate_pips(centers, minimum_distance=5):
-
-    unique = []
-
-    for center in centers:
-
-        duplicate = False
-
-        for existing in unique:
-
-            distance = np.hypot(
-                center[0] - existing[0],
-                center[1] - existing[1]
-            )
-
-            if distance < minimum_distance:
-                duplicate = True
-                break
-
-        if not duplicate:
-            unique.append(center)
-
-    return unique
-
-
-def inspect_pip_evidence(candidate):
-
-    if candidate is None or candidate.size == 0:
-        return False, {}
-
-    height, width = candidate.shape[:2]
-
-    if width < 20 or height < 20:
-        return False, {}
-
-    gray = cv2.cvtColor(
-        candidate,
-        cv2.COLOR_BGR2GRAY
-    )
-
-    blurred = cv2.GaussianBlur(
-        gray,
-        (3, 3),
-        0
-    )
-
-    candidate_area = width * height
-
-    min_pip_area = max(
-        25,
-        candidate_area * 0.0005
-    )
-
-    max_pip_area = candidate_area * 0.025
-
-    _, otsu = cv2.threshold(
-        blurred,
-        0,
-        255,
-        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-    )
-
-    block_size = min(
-        31,
-        min(width, height) // 2 * 2 - 1
-    )
-
-    block_size = max(11, block_size)
-
-    adaptive = cv2.adaptiveThreshold(
-        blurred,
-        255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,
-        block_size,
-        7
-    )
-
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE,
-        (3, 3)
-    )
-
-    otsu_clean = cv2.morphologyEx(
-        otsu,
-        cv2.MORPH_OPEN,
-        kernel
-    )
-
-    adaptive_clean = cv2.morphologyEx(
-        adaptive,
-        cv2.MORPH_OPEN,
-        kernel
-    )
-
-    otsu_centers, otsu_details = filter_interior_pips(
-        otsu_clean,
-        min_pip_area,
-        max_pip_area
-    )
-
-    adaptive_centers, adaptive_details = filter_interior_pips(
-        adaptive_clean,
-        min_pip_area,
-        max_pip_area
-    )
-
-    all_centers = remove_duplicate_pips(
-        otsu_centers + adaptive_centers,
-        minimum_distance=max(
-            4,
-            min(width, height) * 0.025
-        )
-    )
-
-    strong_adaptive = [
-        d for d in adaptive_details
-        if d["circularity"] >= 0.70 and 0.65 <= d["ratio"] <= 1.50
+    raw_masks = [
+        blue_top_mask,
+        blue_full_mask,
+        sat_mask,
+        adapt_light,
+        adapt_dark,
+        otsu_light,
+        otsu_dark,
     ]
+    candidate_boxes = []
+    candidate_scores = []
 
-    valid_pip_evidence = (
-        len(otsu_centers) >= 1
-        or len(strong_adaptive) >= 2
-        or (len(strong_adaptive) == 1 and strong_adaptive[0]["circularity"] >= 0.78)
-    )
-
-    diagnostics = {
-        "otsu_count": len(otsu_centers),
-        "adaptive_count": len(adaptive_centers),
-        "strong_adaptive_count": len(strong_adaptive),
-        "unique_count": len(all_centers),
-        "otsu_details": otsu_details,
-        "adaptive_details": adaptive_details
-    }
-
-    return valid_pip_evidence, diagnostics
-
-
-def detect_dice_in_frame(frame):
-
-    global _last_debug_time
-
-    if frame is None or frame.size == 0:
-        return []
-
-    height, width = frame.shape[:2]
-
-    scale = min(1.0, 640.0 / width)
-
-    if scale < 1.0:
-
-        small_frame = cv2.resize(
-            frame,
-            None,
-            fx=scale,
-            fy=scale,
-            interpolation=cv2.INTER_AREA
-        )
-
-    else:
-        small_frame = frame.copy()
-
-    gray = cv2.cvtColor(
-        small_frame,
-        cv2.COLOR_BGR2GRAY
-    )
-
-    blurred = cv2.GaussianBlur(
-        gray,
-        (5, 5),
-        0
-    )
-
-    median = np.median(blurred)
-
-    lower = int(max(25, 0.66 * median))
-    upper = int(min(220, 1.33 * median))
-
-    if upper <= lower:
-        upper = lower + 50
-
-    edges = cv2.Canny(
-        blurred,
-        lower,
-        upper
-    )
-
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_RECT,
-        (5, 5)
-    )
-
-    closed = cv2.morphologyEx(
-        edges,
-        cv2.MORPH_CLOSE,
-        kernel
-    )
-
-    contours, _ = cv2.findContours(
-        closed,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    detections = []
-    candidate_reports = []
-
-    frame_area = (
-        small_frame.shape[0] *
-        small_frame.shape[1]
-    )
-
-    min_area = frame_area * 0.004
-    max_area = frame_area * 0.25
-
-    candidate_index = 0
-
-    for contour in contours:
-
-        area = cv2.contourArea(contour)
-
-        if area < min_area or area > max_area:
+    for m in raw_masks:
+        if float(np.mean(m > 0)) > 0.55:
             continue
 
-        hull = cv2.convexHull(contour)
-
-        hull_area = cv2.contourArea(hull)
-
-        if hull_area <= 0:
-            continue
-
-        solidity = area / hull_area
-
-        if solidity < 0.65:
-            continue
-
-        x, y, w, h = cv2.boundingRect(hull)
-
-        if w < 20 or h < 20:
-            continue
-
-        ratio = w / float(h)
-
-        if not 0.50 <= ratio <= 2.0:
-            continue
-
-        rectangularity = area / float(w * h)
-
-        if rectangularity < 0.35:
-            continue
-
-        padding_x = max(2, int(w * 0.04))
-        padding_y = max(2, int(h * 0.04))
-
-        x1 = max(0, x - padding_x)
-        y1 = max(0, y - padding_y)
-
-        x2 = min(
-            small_frame.shape[1],
-            x + w + padding_x
-        )
-
-        y2 = min(
-            small_frame.shape[0],
-            y + h + padding_y
-        )
-
-        candidate_crop = small_frame[y1:y2, x1:x2]
-
-        passed, pip_info = inspect_pip_evidence(
-            candidate_crop
-        )
-
-        candidate_index += 1
-
-        candidate_reports.append({
-            "index": candidate_index,
-            "bbox": (x1, y1, x2 - x1, y2 - y1),
-            "area": round(area, 1),
-            "solidity": round(solidity, 3),
-            "ratio": round(ratio, 3),
-            "passed": passed,
-            "pip_info": pip_info
-        })
-
-        if passed:
-
-            original_x = int(x1 / scale)
-            original_y = int(y1 / scale)
-
-            original_w = int((x2 - x1) / scale)
-            original_h = int((y2 - y1) / scale)
-
-            detections.append((
-                original_x,
-                original_y,
-                original_w,
-                original_h
-            ))
-
-    detections = non_max_suppression(
-        detections,
-        threshold=0.45
-    )
-
-    detections.sort(
-        key=lambda box: (
-            box[1],
-            box[0]
-        )
-    )
-
-    current_time = time.perf_counter()
-
-    if DEBUG_ENABLED and (
-        current_time - _last_debug_time >= DEBUG_INTERVAL
-    ):
-
-        _last_debug_time = current_time
-
-        if candidate_reports:
-
-            DEBUG_DIR.mkdir(
-                parents=True,
-                exist_ok=True
-            )
-
-            print("\n========== LIVE DETECTION DIAGNOSTICS ==========")
-
-            for report in candidate_reports:
-
-                print(
-                    f"\nCandidate {report['index']}: "
-                    f"BBox={report['bbox']}"
-                )
-
-                print(
-                    f"Area={report['area']} | "
-                    f"Solidity={report['solidity']} | "
-                    f"Ratio={report['ratio']}"
-                )
-
-                info = report["pip_info"]
-
-                print(
-                    f"Otsu pips={info.get('otsu_count', 0)} | "
-                    f"Adaptive pips={info.get('adaptive_count', 0)} | "
-                    f"Strong adaptive={info.get('strong_adaptive_count', 0)} | "
-                    f"Unique pips={info.get('unique_count', 0)}"
-                )
-
-                print(
-                    "Otsu contour details:",
-                    info.get("otsu_details", [])
-                )
-
-                print(
-                    "Adaptive contour details:",
-                    info.get("adaptive_details", [])
-                )
-
-                print(
-                    "DECISION:",
-                    "ACCEPTED" if report["passed"] else "REJECTED"
-                )
-
-                crop_x, crop_y, crop_w, crop_h = report["bbox"]
-
-                debug_crop = small_frame[
-                    crop_y:crop_y + crop_h,
-                    crop_x:crop_x + crop_w
-                ]
-
-                cv2.imwrite(
-                    str(
-                        DEBUG_DIR /
-                        f"candidate_{report['index']}.jpg"
-                    ),
-                    debug_crop
-                )
-
-            print("\nFinal detections:", len(detections))
-            print("===============================================\n")
-
-        else:
-            print("\nNo candidates passed the geometric filters.")
-
-    return detections
-
-
-# Alias so `from src.dice_detection.dice_detector import detect_dice` works seamlessly
-detect_dice = detect_dice_in_frame
-
-
-class TrackedDie:
-    def __init__(self, track_id, bbox):
-        self.id = track_id
-        self.bbox = tuple(float(v) for v in bbox)
-        self.missing_frames = 0
-        self.stationary_frames = 0
-        self.last_center = self._center(bbox)
-
-        self.face_history = deque(maxlen=5)
-        self.locked_face = None
-        self.locked_confidence = 0.0
-
-    @staticmethod
-    def _center(bbox):
-        x, y, w, h = bbox
-        return (x + w / 2.0, y + h / 2.0)
-
-    def update_bbox(self, new_bbox, alpha=0.65):
-        old_x, old_y, old_w, old_h = self.bbox
-        new_x, new_y, new_w, new_h = new_bbox
-
-        smoothed = (
-            alpha * new_x + (1.0 - alpha) * old_x,
-            alpha * new_y + (1.0 - alpha) * old_y,
-            alpha * new_w + (1.0 - alpha) * old_w,
-            alpha * new_h + (1.0 - alpha) * old_h,
-        )
-
-        new_center = self._center(smoothed)
-        displacement = np.hypot(
-            new_center[0] - self.last_center[0],
-            new_center[1] - self.last_center[1]
-        )
-
-        if displacement < 4.0:
-            self.stationary_frames += 1
-        else:
-            self.stationary_frames = 0
-            self.face_history.clear()
-            self.locked_face = None
-            self.locked_confidence = 0.0
-
-        self.bbox = smoothed
-        self.last_center = new_center
-        self.missing_frames = 0
-
-    def int_bbox(self):
-        return tuple(int(round(v)) for v in self.bbox)
-
-    def record_face(self, face_result):
-        if face_result.get("status") == "VALIDATED" and face_result.get("face") is not None:
-            self.face_history.append(
-                (face_result["face"], face_result["confidence"])
-            )
-        else:
-            self.face_history.append(None)
-
-        if self.stationary_frames >= 2:
-            valid_votes = [v for v in self.face_history if v is not None]
-            if len(valid_votes) >= 3:
-                counts = Counter(face for face, _ in valid_votes)
-                top_face, vote_count = counts.most_common(1)[0]
-                if vote_count >= 3:
-                    matching_confs = [
-                        conf for face, conf in valid_votes if face == top_face
-                    ]
-                    self.locked_face = top_face
-                    self.locked_confidence = round(float(np.mean(matching_confs)), 3)
-
-
-class DiceTracker:
-    def __init__(self, max_missing_frames=5, max_match_distance=75.0):
-        self.tracks = {}
-        self.next_id = 1
-        self.max_missing_frames = max_missing_frames
-        self.max_match_distance = max_match_distance
-
-    def update(self, frame, detections=None):
-        if detections is None:
-            detections = detect_dice_in_frame(frame)
-
-        unmatched_track_ids = set(self.tracks.keys())
-        matched_pairs = []
-
-        candidate_matches = []
-        for track_id, track in self.tracks.items():
-            tx, ty = track.last_center
-            for det_idx, det in enumerate(detections):
-                dx = det[0] + det[2] / 2.0
-                dy = det[1] + det[3] / 2.0
-                dist = np.hypot(tx - dx, ty - dy)
-                iou = compute_iou(track.int_bbox(), det)
-
-                if iou >= 0.25 or dist <= self.max_match_distance:
-                    score = iou * 100.0 - dist * 0.25
-                    candidate_matches.append((score, track_id, det_idx))
-
-        candidate_matches.sort(reverse=True)
-        used_detections = set()
-
-        for _, track_id, det_idx in candidate_matches:
-            if track_id in unmatched_track_ids and det_idx not in used_detections:
-                matched_pairs.append((track_id, det_idx))
-                unmatched_track_ids.remove(track_id)
-                used_detections.add(det_idx)
-
-        for track_id, det_idx in matched_pairs:
-            self.tracks[track_id].update_bbox(detections[det_idx])
-
-        for track_id in list(unmatched_track_ids):
-            self.tracks[track_id].missing_frames += 1
-            if self.tracks[track_id].missing_frames > self.max_missing_frames:
-                del self.tracks[track_id]
-
-        for det_idx, det in enumerate(detections):
-            if det_idx not in used_detections:
-                new_track = TrackedDie(self.next_id, det)
-                self.tracks[self.next_id] = new_track
-                self.next_id += 1
-
-        h, w = frame.shape[:2]
-        results = []
-
-        for track_id in sorted(self.tracks.keys()):
-            track = self.tracks[track_id]
-            if track.missing_frames > 0:
+        cleaned = cv2.morphologyEx(m, cv2.MORPH_OPEN, k_open)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
+        contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if not (min_area <= area <= max_area):
                 continue
 
-            bx, by, bw, bh = track.int_bbox()
-            x1 = max(0, bx)
-            y1 = max(0, by)
-            x2 = min(w, bx + bw)
-            y2 = min(h, by + bh)
+            hull = cv2.convexHull(cnt)
+            hull_area = max(cv2.contourArea(hull), 1.0)
+            solidity = area / hull_area
+            # Rounded-corner physical dice have solidity ~0.83–0.98
+            if solidity < 0.82:
+                continue
 
-            crop = frame[y1:y2, x1:x2]
-            face_result = recognize_face(crop)
-            track.record_face(face_result)
+            (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+            if rw < 18 or rh < 18:
+                continue
+            rot_aspect = rw / float(max(rh, 1.0))
+            # Allow perspective foreshortening up to 1.65:1 on angled camera views
+            if not (0.60 <= rot_aspect <= 1.65):
+                continue
+            rectangularity = area / max(float(rw * rh), 1.0)
+            if rectangularity < 0.74:
+                continue
 
-            results.append({
-                "id": track.id,
-                "bbox": (x1, y1, x2 - x1, y2 - y1),
-                "is_settled": track.stationary_frames >= 2,
-                "face": track.locked_face,
-                "confidence": track.locked_confidence,
-                "status": "LOCKED" if track.locked_face is not None else "SETTLING",
-                "raw_face": face_result.get("face"),
-            })
+            x, y, w, h = cv2.boundingRect(cnt)
+            if x <= 1 and y <= 1 and (w >= fw * 0.85 or h >= fh * 0.85):
+                continue
 
-        return results
+            roi_gray = gray[y : y + h, x : x + w]
+            if roi_gray.size == 0 or float(np.std(roi_gray)) < 14.0:
+                continue
+
+            pad_x = max(3, int(w * 0.06))
+            pad_y = max(3, int(h * 0.06))
+            bx = max(0, x - pad_x)
+            by = max(0, y - pad_y)
+            bw = min(fw - bx, w + 2 * pad_x)
+            bh = min(fh - by, h + 2 * pad_y)
+
+            rot_squareness = 1.0 - abs(1.0 - min(rot_aspect, 1.0 / rot_aspect))
+            score = 0.40 * solidity + 0.35 * rectangularity + 0.25 * rot_squareness
+            candidate_boxes.append((bx, by, bw, bh))
+            candidate_scores.append(score)
+
+    merged = _non_max_suppression(candidate_boxes, candidate_scores, iou_thresh=0.30)
+    return merged[:max_candidates]
+
+
+detect_dice = detect_dice_in_frame

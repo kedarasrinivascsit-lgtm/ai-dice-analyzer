@@ -71,8 +71,8 @@ def mobile_cam(
 
 if "dice_tracker" not in st.session_state:
     st.session_state.dice_tracker = DiceTracker(
-        max_distance=110.0,
-        max_missing=16,
+        max_distance=115.0,
+        max_missing=18,
         min_stable_frames=2,
         consensus_window=9,
     )
@@ -122,11 +122,12 @@ def run_monte_carlo_1800(num_dice=2, motion_energy=0.25):
     return top_groups
 
 
-def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occluded=False):
+def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, occlusion_score=0.0):
     h, w = bgr_frame.shape[:2]
     raw_boxes = detect_dice_in_frame(bgr_frame)
 
-    verified_boxes = []
+    # Evaluate every candidate box once; keep valid dice AND strong stabilizing candidates
+    active_boxes = []
     cached_results = {}
     for bx, by, bw, bh in raw_boxes:
         x1, y1 = max(0, bx), max(0, by)
@@ -135,26 +136,28 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
             continue
         crop = bgr_frame[y1:y2, x1:x2]
         res = recognize_face(crop)
+        box_tuple = (bx, by, bw, bh)
         if res["status"] == "VALIDATED" and res["face"] is not None:
-            box_tuple = (bx, by, bw, bh)
-            verified_boxes.append(box_tuple)
+            active_boxes.append(box_tuple)
+            cached_results[box_tuple] = res
+        elif force_instant_lock is False and res.get("confidence", 0.0) >= 0.35:
+            active_boxes.append(box_tuple)
             cached_results[box_tuple] = res
 
+    # Only declare cup occlusion when NO dice are visible AND metallic/dark cover fills >62% of frame
+    true_occluded = (len(active_boxes) == 0) and (float(occlusion_score) > 0.62)
+
     try:
-        tracker.update(verified_boxes, scene_occluded=scene_occluded)
+        tracker.update(active_boxes, scene_occluded=true_occluded)
     except TypeError:
-        # Upgrade legacy session-state tracker instance seamlessly
         tracker = DiceTracker(
-            max_distance=110.0,
-            max_missing=16,
+            max_distance=115.0,
+            max_missing=18,
             min_stable_frames=2,
             consensus_window=9,
         )
         st.session_state.dice_tracker = tracker
-        try:
-            tracker.update(verified_boxes, scene_occluded=scene_occluded)
-        except TypeError:
-            tracker.update(verified_boxes)
+        tracker.update(active_boxes, scene_occluded=true_occluded)
 
     for tid, tinfo in list(tracker.tracks.items()):
         if tinfo["missing"] > 0 or tinfo.get("occluded"):
@@ -171,7 +174,7 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
 
         tracker.record_face(tid, res["face"], res["confidence"])
 
-        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.58:
+        if force_instant_lock and res["face"] is not None and res["confidence"] >= 0.50:
             tinfo["locked_face"] = int(res["face"])
             tinfo["confidence"] = round(float(res["confidence"]), 3)
             tinfo["status"] = "VERIFIED"
@@ -194,6 +197,7 @@ def process_bgr_frame(bgr_frame, tracker, force_instant_lock=False, scene_occlud
         )
 
     return summary, norm_dets
+
 
 def render_dice_analysis_panel(summary):
     st.markdown("### 📊 Detection Summary")
@@ -280,13 +284,13 @@ if nav_mode == "Live Camera":
                 st.session_state.common_groups_ui = []
             elif action in ("dice_frame", "capture_now"):
                 frame_bgr = decode_b64_to_bgr(cam_event.get("b64"))
-                is_occluded = float(cam_event.get("occlusion", 0.0)) > 0.45
+                occ_val = float(cam_event.get("occlusion", 0.0))
                 if frame_bgr is not None:
                     summary, norm_dets = process_bgr_frame(
                         frame_bgr,
                         st.session_state.dice_tracker,
                         force_instant_lock=(action == "capture_now"),
-                        scene_occluded=is_occluded,
+                        occlusion_score=occ_val,
                     )
                     st.session_state.server_detections = norm_dets
                     st.session_state.common_groups_ui = summary["common_groups"]
