@@ -1,207 +1,127 @@
 import cv2
 import numpy as np
-from .die_classifier import verify_and_classify_die
 
 
-def non_max_suppression(detections, threshold=0.35):
-    if not detections:
+def _non_max_suppression(boxes, scores, iou_thresh=0.42):
+    if not boxes:
+        return []
+    b = np.array(boxes, dtype=np.float32)
+    s = np.array(scores, dtype=np.float32)
+    x1, y1 = b[:, 0], b[:, 1]
+    x2, y2 = b[:, 0] + b[:, 2], b[:, 1] + b[:, 3]
+    areas = b[:, 2] * b[:, 3]
+    order = s.argsort()[::-1]
+
+    keep = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(tuple(int(v) for v in boxes[i]))
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+
+        w = np.maximum(0.0, xx2 - xx1)
+        h = np.maximum(0.0, yy2 - yy1)
+        inter = w * h
+        union = areas[i] + areas[order[1:]] - inter
+        iou = inter / np.maximum(union, 1.0)
+        order = order[1:][iou <= iou_thresh]
+    return keep
+
+
+def _split_touching_box(x, y, w, h):
+    """Splits 2:1 touching adjacent dice into two square sub-proposals."""
+    ratio = w / float(max(h, 1))
+    if 1.72 <= ratio <= 2.45:
+        half_w = w // 2
+        return [(x, y, half_w, h), (x + half_w, y, w - half_w, h)]
+    if 0.41 <= ratio <= 0.58:
+        half_h = h // 2
+        return [(x, y, w, half_h), (x, y + half_h, w, h - half_h)]
+    return [(x, y, w, h)]
+
+
+def detect_dice_in_frame(frame_bgr, max_candidates=60):
+    """
+    Phase 1 & 2 Multi-Dice Detector:
+    Combines luminance adaptive thresholding, CLAHE Otsu, and HSV chromatic
+    segmentation (blue, red, green, yellow, dark/white dice) with morphological
+    shadow detachment so all visible dice get tight bounding boxes simultaneously.
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
         return []
 
-    detections = sorted(
-        detections,
-        key=lambda item: item[4],
-        reverse=True,
-    )
+    fh, fw = frame_bgr.shape[:2]
+    frame_area = float(fh * fw)
+    min_area = max(320.0, frame_area * 0.0014)
+    max_area = frame_area * 0.24
 
-    selected = []
-    while detections:
-        current = detections.pop(0)
-        selected.append(current)
-        x1, y1, w1, h1, _ = current
-        remaining = []
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(blurred)
 
-        for box in detections:
-            x2, y2, w2, h2, _ = box
-            ix1 = max(x1, x2)
-            iy1 = max(y1, y2)
-            ix2 = min(x1 + w1, x2 + w2)
-            iy2 = min(y1 + h1, y2 + h2)
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    # Colored dice mask (captures blue, cyan, red, green, yellow dice cleanly)
+    sat_mask = cv2.inRange(hsv, np.array([0, 48, 38]), np.array([180, 255, 255]))
+    # Specific blue/indigo dice boost (common in test sessions)
+    blue_mask = cv2.inRange(hsv, np.array([88, 42, 35]), np.array([142, 255, 255]))
 
-            intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-            union = w1 * h1 + w2 * h2 - intersection
-            iou = intersection / max(union, 1)
-
-            if iou < threshold:
-                remaining.append(box)
-
-        detections = remaining
-
-    return selected
-
-
-def _extract_contours_from_map(binary_map, min_area, max_area, raw_boxes):
-    contours, _ = cv2.findContours(binary_map, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < min_area or area > max_area:
-            continue
-
-        hull = cv2.convexHull(contour)
-        hull_area = cv2.contourArea(hull)
-        if hull_area <= 0:
-            continue
-
-        solidity = area / hull_area
-        x, y, w, h = cv2.boundingRect(hull)
-        if w < 14 or h < 14:
-            continue
-
-        aspect = w / float(h)
-
-        # If two dice touch side-by-side (aspect ~1.7-2.6 or lower solidity), split them
-        if (1.68 <= aspect <= 2.75 or (solidity < 0.72 and area > min_area * 2.2)):
-            roi = binary_map[y : y + h, x : x + w]
-            eroded = cv2.erode(roi, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
-            sub_cnts, _ = cv2.findContours(eroded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if len(sub_cnts) >= 2:
-                for sc in sub_cnts:
-                    if cv2.contourArea(sc) < min_area * 0.55:
-                        continue
-                    sx, sy, sw, sh = cv2.boundingRect(sc)
-                    if sw >= 13 and sh >= 13 and 0.62 <= (sw / float(sh)) <= 1.62:
-                        raw_boxes.append((int(x + sx), int(y + sy), int(sw), int(sh), 0.85))
-                continue
-
-        if solidity < 0.68:
-            continue
-        if not (0.62 <= aspect <= 1.62):
-            continue
-
-        rectangularity = area / float(w * h)
-        if rectangularity < 0.45:
-            continue
-
-        # Score candidate by squareness and solidity so small dice rank ahead of large clutter
-        square_score = 1.0 - min(abs(1.0 - aspect), 0.6)
-        geom_priority = 0.55 * solidity + 0.45 * square_score
-        raw_boxes.append((int(x), int(y), int(w), int(h), float(geom_priority)))
-
-
-def _generate_candidate_boxes(small_frame):
-    """
-    Generates multi-die candidate bounding boxes across:
-    1. CLAHE-equalized adaptive light/dark segmentation (handles uneven lighting across 8-12+ dice)
-    2. Color saturation & LAB b* channels (isolates blue/colored dice on light/wood surfaces)
-    3. Multi-scale Canny edge contours
-    """
-    h_img, w_img = small_frame.shape[:2]
-    frame_area = h_img * w_img
-    min_area = max(150, int(frame_area * 0.00055))
-    max_area = int(frame_area * 0.25)
-
-    gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
-    blurred = cv2.GaussianBlur(clahe, (5, 5), 0)
-
-    hsv = cv2.cvtColor(small_frame, cv2.COLOR_BGR2HSV)
-    sat_blurred = cv2.GaussianBlur(hsv[:, :, 1], (5, 5), 0)
-
-    lab = cv2.cvtColor(small_frame, cv2.COLOR_BGR2LAB)
-    b_channel = cv2.GaussianBlur(lab[:, :, 2], (5, 5), 0)
-
-    raw_boxes = []
-    close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-
-    # 1. Color & Blue-Channel Segmentation
-    _, sat_mask = cv2.threshold(sat_blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    sat_mask = cv2.morphologyEx(sat_mask, cv2.MORPH_CLOSE, close_kernel)
-    _, blue_mask = cv2.threshold(b_channel, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    blue_mask = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, close_kernel)
-
-    # 2. Local Adaptive Light & Dark Segmentation (supports 8-12+ dice across shadows)
+    _, otsu_light = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, otsu_dark = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     adapt_light = cv2.adaptiveThreshold(
-        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 45, -7
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 41, -6
     )
     adapt_dark = cv2.adaptiveThreshold(
-        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 45, 7
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 41, 6
     )
 
-    # 3. Global Otsu Light & Dark
-    _, otsu_light = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    _, otsu_dark = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
 
-    # 4. Canny Edge Contours
-    median = np.median(blurred)
-    lower = int(max(18, 0.55 * median))
-    upper = int(min(220, 1.33 * median))
-    if upper <= lower:
-        upper = lower + 40
-    edges = cv2.Canny(blurred, lower, upper)
-    closed_edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    raw_masks = [sat_mask, blue_mask, otsu_light, otsu_dark, adapt_light, adapt_dark]
+    candidate_boxes = []
+    candidate_scores = []
 
-    for binary_map in (sat_mask, blue_mask, adapt_light, adapt_dark, otsu_light, otsu_dark, closed_edges):
-        _extract_contours_from_map(binary_map, min_area, max_area, raw_boxes)
+    for m in raw_masks:
+        cleaned = cv2.morphologyEx(m, cv2.MORPH_OPEN, k_open)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, k_close)
+        contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    # Deduplicate overlapping proposals while preserving up to 60 distinct multi-die candidates
-    deduped = []
-    for (x, y, w, h, prio) in sorted(raw_boxes, key=lambda b: b[4], reverse=True):
-        is_dup = False
-        for (ux, uy, uw, uh, _) in deduped:
-            ix1, iy1 = max(x, ux), max(y, uy)
-            ix2, iy2 = min(x + w, ux + uw), min(y + h, uy + uh)
-            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-            union = w * h + uw * uh - inter
-            if (inter / max(union, 1)) > 0.70:
-                is_dup = True
-                break
-        if not is_dup:
-            deduped.append((x, y, w, h, prio))
-        if len(deduped) >= 60:
-            break
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if not (min_area <= area <= max_area):
+                continue
 
-    return [(x, y, w, h) for (x, y, w, h, _) in deduped]
+            hull = cv2.convexHull(cnt)
+            hull_area = max(cv2.contourArea(hull), 1.0)
+            solidity = area / hull_area
+            # Reject irregular hands, fingers, and curved cup rims
+            if solidity < 0.76:
+                continue
 
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < 18 or h < 18:
+                continue
 
-def detect_dice_in_frame(frame):
-    """
-    Detects all visible 6-sided dice simultaneously in `frame` without capping
-    at a single die, rejecting background objects via 3x3 canonical d6 + ML gate.
-    """
-    if frame is None or frame.size == 0:
-        return []
+            for sx, sy, sw, sh in _split_touching_box(x, y, w, h):
+                aspect = sw / float(max(sh, 1))
+                if not (0.55 <= aspect <= 1.82):
+                    continue
+                if sw * sh < min_area or sw * sh > max_area:
+                    continue
 
-    height, width = frame.shape[:2]
-    scale = min(1.0, 640.0 / width)
-    small_frame = (
-        cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        if scale < 1.0
-        else frame.copy()
-    )
+                pad_x = max(2, int(sw * 0.06))
+                pad_y = max(2, int(sh * 0.06))
+                bx = max(0, sx - pad_x)
+                by = max(0, sy - pad_y)
+                bw = min(fw - bx, sw + 2 * pad_x)
+                bh = min(fh - by, sh + 2 * pad_y)
 
-    raw_boxes = _generate_candidate_boxes(small_frame)
-    verified = []
+                squareness = 1.0 - abs(1.0 - min(aspect, 1.0 / aspect))
+                score = 0.55 * solidity + 0.45 * squareness
+                candidate_boxes.append((bx, by, bw, bh))
+                candidate_scores.append(score)
 
-    for (x, y, w, h) in raw_boxes:
-        for pad_ratio in (0.0, 0.05):
-            pad_x = int(round(w * pad_ratio))
-            pad_y = int(round(h * pad_ratio))
-            x1 = max(0, x - pad_x)
-            y1 = max(0, y - pad_y)
-            x2 = min(small_frame.shape[1], x + w + pad_x)
-            y2 = min(small_frame.shape[0], y + h + pad_y)
-
-            crop = small_frame[y1:y2, x1:x2]
-            is_die, _, conf = verify_and_classify_die(crop, min_die_prob=0.52)
-            if is_die:
-                verified.append((
-                    int(x1 / scale),
-                    int(y1 / scale),
-                    int((x2 - x1) / scale),
-                    int((y2 - y1) / scale),
-                    conf,
-                ))
-                break
-
-    merged = non_max_suppression(verified, threshold=0.35)
-    merged.sort(key=lambda b: (b[1] // 30, b[0]))
-    return [(x, y, w, h) for (x, y, w, h, _) in merged]
+    merged = _non_max_suppression(candidate_boxes, candidate_scores, iou_thresh=0.45)
+    return merged[:max_candidates]

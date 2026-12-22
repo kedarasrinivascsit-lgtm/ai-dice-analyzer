@@ -1,16 +1,7 @@
-from pathlib import Path
 import cv2
 import numpy as np
 
-try:
-    import joblib
-    from sklearn.ensemble import ExtraTreesClassifier
-    SKLEARN_AVAILABLE = True
-except ImportError:
-    SKLEARN_AVAILABLE = False
-
 RECT_SIZE = 128
-MODEL_PATH = Path(__file__).resolve().parents[2] / "results" / "die_gate_model_v5.joblib"
 
 CANONICAL_D6_MASKS = {
     1: [frozenset({4})],
@@ -57,10 +48,9 @@ def _order_quad_points(pts):
 
 def rectify_top_face(crop_bgr):
     """
-    Phase 3 Top-Face Extraction:
-    1. Isolates the dominant top-face contour from background and shaded side faces.
-    2. Warps 4-corner polygons via perspective homography, or deskews rounded-corner
-       dice via minAreaRect into a flat 128x128 canonical top-face square.
+    Phase 4 Top-Face Extraction:
+    Isolates the die top face from background/shadows and warps it into
+    a flat 128x128 canonical square via perspective quad or minAreaRect deskewing.
     """
     if crop_bgr is None or crop_bgr.size == 0:
         return None
@@ -103,10 +93,9 @@ def rectify_top_face(crop_bgr):
                 M = cv2.getPerspectiveTransform(src_pts, dst_pts)
                 return cv2.warpPerspective(crop_bgr, M, (RECT_SIZE, RECT_SIZE))
 
-            # Fallback for rounded-corner rotated dice: deskew using minAreaRect
             rect_box = cv2.minAreaRect(largest)
             box_w, box_h = rect_box[1]
-            if box_w >= 12 and box_h >= 12 and 0.65 <= (box_w / float(box_h)) <= 1.54:
+            if box_w >= 12 and box_h >= 12 and 0.62 <= (box_w / float(box_h)) <= 1.60:
                 box_pts = cv2.boxPoints(rect_box).astype(np.float32)
                 src_pts = _order_quad_points(box_pts)
                 dst_pts = np.array(
@@ -125,10 +114,6 @@ def rectify_top_face(crop_bgr):
 
 
 def _is_light_die_body(blurred_gray):
-    """
-    Determines whether the die body is lighter than its pips (white die / dark pips)
-    or darker than its pips (blue/colored die / white pips).
-    """
     ring = np.zeros_like(blurred_gray, dtype=bool)
     ring[12 : RECT_SIZE - 12, 12 : RECT_SIZE - 12] = True
     ring[22 : RECT_SIZE - 22, 22 : RECT_SIZE - 22] = False
@@ -141,17 +126,17 @@ def _is_light_die_body(blurred_gray):
 
 def extract_rectified_pips(rect_bgr):
     """
-    Phase 4 Pip Detection:
-    Extracts circular pips inside the rectified 128x128 top face using
-    polarity-aware multi-threshold consensus (Otsu + Adaptive + CLAHE).
+    Phase 5 Pip Detection (1 to 6):
+    Extracts circular pips using polarity-aware multi-threshold consensus
+    (Otsu + Adaptive + CLAHE) with real-camera contrast tolerance.
     """
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
 
     is_light_die = _is_light_die_body(blurred)
     inv_flag = cv2.THRESH_BINARY_INV if is_light_die else cv2.THRESH_BINARY
-    c1 = 7 if is_light_die else -7
-    c2 = 8 if is_light_die else -8
+    c1 = 6 if is_light_die else -6
+    c2 = 7 if is_light_die else -7
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4)).apply(blurred)
 
     masks = [
@@ -166,20 +151,20 @@ def extract_rectified_pips(rect_bgr):
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if not 12 <= area <= 650:
+            if not 10 <= area <= 720:
                 continue
             peri = cv2.arcLength(cnt, True)
             if peri <= 0:
                 continue
             circ = 4.0 * np.pi * area / (peri * peri)
-            if circ < 0.55:
+            if circ < 0.50:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
-            if bw < 3 or bh < 3 or not (0.48 <= bw / float(bh) <= 2.15):
+            if bw < 3 or bh < 3 or not (0.45 <= bw / float(bh) <= 2.25):
                 continue
             cx = (x + bw * 0.5) / float(RECT_SIZE)
             cy = (y + bh * 0.5) / float(RECT_SIZE)
-            if not (0.08 <= cx <= 0.92 and 0.08 <= cy <= 0.92):
+            if not (0.07 <= cx <= 0.93 and 0.07 <= cy <= 0.93):
                 continue
 
             patch = blurred[
@@ -193,12 +178,12 @@ def extract_rectified_pips(rect_bgr):
                 float(np.percentile(patch, 80 if is_light_die else 20))
                 - float(np.median(pip_core))
             )
-            if contrast < 24.0:
+            if contrast < 18.0:
                 continue
 
             matched = False
             for b in vote_buckets:
-                if np.hypot(b["cx"] - cx, b["cy"] - cy) < 0.09:
+                if np.hypot(b["cx"] - cx, b["cy"] - cy) < 0.10:
                     b["votes"] += 1
                     b["cx"] = (b["cx"] + cx) * 0.5
                     b["cy"] = (b["cy"] + cy) * 0.5
@@ -218,16 +203,12 @@ def extract_rectified_pips(rect_bgr):
     confirmed = [b for b in vote_buckets if b["votes"] >= 2]
     if len(confirmed) >= 2:
         med_area = float(np.median([p["area"] for p in confirmed]))
-        confirmed = [p for p in confirmed if 0.40 * med_area <= p["area"] <= 2.15 * med_area]
+        confirmed = [p for p in confirmed if 0.36 * med_area <= p["area"] <= 2.35 * med_area]
 
     return confirmed
 
 
 def _filter_top_face_pips(pips):
-    """
-    Excludes lower-edge side-face pips when a 3D angled die shows both top
-    and side faces inside one bounding box.
-    """
     if len(pips) <= 1:
         return pips
 
@@ -249,10 +230,10 @@ def match_canonical_3x3_grid(pips):
 
     if n == 1:
         dist = float(np.linalg.norm(pts[0] - np.array([0.50, 0.50], dtype=np.float32)))
-        if dist > 0.22:
+        if dist > 0.24:
             return None, 0.0, 1.0
         circ_score = float(pips[0]["circ"])
-        align_score = float(np.clip((1.0 - dist / 0.24) * 0.6 + circ_score * 0.4, 0.0, 1.0))
+        align_score = float(np.clip((1.0 - dist / 0.25) * 0.6 + circ_score * 0.4, 0.0, 1.0))
         return 1, align_score, dist
 
     min_xy = np.min(pts, axis=0)
@@ -261,7 +242,7 @@ def match_canonical_3x3_grid(pips):
 
     norm_pts = pts.copy()
     for axis in (0, 1):
-        if span_xy[axis] >= 0.22:
+        if span_xy[axis] >= 0.20:
             norm_pts[:, axis] = 0.24 + ((pts[:, axis] - min_xy[axis]) / span_xy[axis]) * 0.52
         else:
             norm_pts[:, axis] = 0.50 + (pts[:, axis] - np.mean(pts[:, axis]))
@@ -274,7 +255,7 @@ def match_canonical_3x3_grid(pips):
         nearest_cell = int(np.argmin(dists))
         min_dist = float(dists[nearest_cell])
 
-        if min_dist > 0.16 or nearest_cell in assigned_cells:
+        if min_dist > 0.18 or nearest_cell in assigned_cells:
             return None, 0.0, 1.0
 
         assigned_cells.add(nearest_cell)
@@ -285,198 +266,51 @@ def match_canonical_3x3_grid(pips):
         if occupied in valid_masks:
             mean_err = float(np.mean(snap_errors))
             circ_score = float(np.mean([p["circ"] for p in pips]))
-            align_score = float(np.clip((1.0 - mean_err / 0.18) * 0.6 + circ_score * 0.4, 0.0, 1.0))
+            align_score = float(np.clip((1.0 - mean_err / 0.20) * 0.6 + circ_score * 0.4, 0.0, 1.0))
             return face_val, align_score, mean_err
 
     return None, 0.0, 1.0
 
 
-def extract_die_features(rect_bgr, pips=None, snap_err=1.0):
+def _score_die_face_body(rect_bgr, pips, snap_err):
+    """
+    Fast, deterministic <2ms die-face body verifier:
+    Validates uniform die body tone, clean border ring, and canonical 3x3 pip layout,
+    rejecting fingers, hands, metallic cups, and textured background clutter.
+    """
     gray = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    lab = cv2.cvtColor(rect_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-
     core_gray = gray[14 : RECT_SIZE - 14, 14 : RECT_SIZE - 14]
-    p10, p25, p50, p75, p90 = np.percentile(core_gray, [10, 25, 50, 75, 90])
+    p25, p50, p75 = np.percentile(core_gray, [25, 50, 75])
     body_tone = p75 if abs(p75 - p50) <= abs(p25 - p50) else p25
-    uniform_ratio = float(np.mean(np.abs(core_gray - body_tone) <= 32.0))
-    contrast_span = float(p90 - p10) / 255.0
-
-    a_std = float(np.std(lab[14 : RECT_SIZE - 14, 14 : RECT_SIZE - 14, 1])) / 64.0
-    b_std = float(np.std(lab[14 : RECT_SIZE - 14, 14 : RECT_SIZE - 14, 2])) / 64.0
+    uniform_ratio = float(np.mean(np.abs(core_gray - body_tone) <= 38.0))
 
     ring_mask = np.zeros((RECT_SIZE, RECT_SIZE), dtype=bool)
-    ring_mask[12 : RECT_SIZE - 12, 12 : RECT_SIZE - 12] = True
+    ring_mask[10 : RECT_SIZE - 10, 10 : RECT_SIZE - 10] = True
     ring_mask[20 : RECT_SIZE - 20, 20 : RECT_SIZE - 20] = False
-    border_uniform = float(np.mean(np.abs(gray[ring_mask] - body_tone) <= 36.0))
+    border_uniform = float(np.mean(np.abs(gray[ring_mask] - body_tone) <= 42.0))
 
-    edges = cv2.Canny(core_gray.astype(np.uint8), 50, 140)
-    edge_density = float(np.mean(edges > 0))
-
-    cell_stds = []
-    step = RECT_SIZE // 3
-    for r in range(3):
-        for c in range(3):
-            patch = gray[r * step : (r + 1) * step, c * step : (c + 1) * step]
-            cell_stds.append(float(np.std(patch)) / 64.0)
-
-    _, bin_mask = cv2.threshold(core_gray.astype(np.uint8), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    hu = cv2.HuMoments(cv2.moments(bin_mask)).flatten()
-    hu_log = [-np.sign(h) * np.log10(max(abs(h), 1e-12)) / 10.0 for h in hu]
-
-    if pips is None:
-        pips = extract_rectified_pips(rect_bgr)
-    pip_cnt = len(pips)
     mean_circ = float(np.mean([p["circ"] for p in pips])) if pips else 0.0
-    area_cv = (
-        float(np.std([p["area"] for p in pips]) / max(np.mean([p["area"] for p in pips]), 1.0))
-        if pip_cnt >= 2
-        else 0.0
+    if uniform_ratio < 0.48 or border_uniform < 0.48 or mean_circ < 0.50 or snap_err > 0.18:
+        return 0.0
+
+    prob = (
+        0.38 * uniform_ratio
+        + 0.24 * border_uniform
+        + 0.22 * mean_circ
+        + 0.16 * max(0.0, 1.0 - snap_err / 0.20)
     )
-
-    feats = [
-        uniform_ratio,
-        contrast_span,
-        a_std,
-        b_std,
-        border_uniform,
-        edge_density,
-        pip_cnt / 6.0,
-        mean_circ,
-        area_cv,
-        float(snap_err),
-    ] + cell_stds + hu_log + [0.0] * 6
-
-    return np.array(feats[:32], dtype=np.float32)
+    return float(np.clip(prob, 0.0, 1.0))
 
 
-class DieGateClassifier:
-    def __init__(self):
-        self.model = None
-        if SKLEARN_AVAILABLE:
-            if MODEL_PATH.exists():
-                try:
-                    self.model = joblib.load(MODEL_PATH)
-                except Exception:
-                    self.model = None
-            if self.model is None:
-                self._bootstrap_and_save()
-
-    def _synthesize_sample(self, face_val, is_positive=True, rng=None):
-        rng = rng or np.random.default_rng(42)
-        bg_tone = int(rng.integers(40, 235))
-        img = np.full((RECT_SIZE, RECT_SIZE, 3), bg_tone, dtype=np.uint8)
-
-        style = int(rng.integers(0, 3))
-        if style == 0:
-            body_bgr = (int(rng.integers(195, 248)), int(rng.integers(195, 248)), int(rng.integers(195, 248)))
-            pip_bgr = (int(rng.integers(15, 60)), int(rng.integers(15, 60)), int(rng.integers(15, 60)))
-        elif style == 1:
-            body_bgr = (int(rng.integers(20, 140)), int(rng.integers(30, 130)), int(rng.integers(120, 220)))
-            pip_bgr = (int(rng.integers(220, 255)), int(rng.integers(220, 255)), int(rng.integers(220, 255)))
-        else:
-            body_bgr = (int(rng.integers(20, 75)), int(rng.integers(20, 75)), int(rng.integers(20, 75)))
-            pip_bgr = (int(rng.integers(210, 252)), int(rng.integers(210, 252)), int(rng.integers(210, 252)))
-
-        pad = int(rng.integers(0, 12))
-        cv2.rectangle(img, (pad, pad), (RECT_SIZE - pad, RECT_SIZE - pad), body_bgr, -1)
-
-        grad = np.linspace(-14, 14, RECT_SIZE, dtype=np.float32)[None, :, None]
-        img = np.clip(img.astype(np.float32) + grad, 0, 255).astype(np.uint8)
-
-        if is_positive:
-            masks = CANONICAL_D6_MASKS[face_val]
-            chosen = masks[int(rng.integers(0, len(masks)))]
-            pip_r = int(rng.integers(6, 12))
-            scale_jit = rng.uniform(0.88, 1.06)
-            jitter = rng.normal(0.0, 0.022, size=(len(chosen), 2))
-            for idx, cell_id in enumerate(chosen):
-                gx = 0.50 + (GRID_CENTERS[cell_id][0] - 0.50) * scale_jit + jitter[idx, 0]
-                gy = 0.50 + (GRID_CENTERS[cell_id][1] - 0.50) * scale_jit + jitter[idx, 1]
-                cx = int(np.clip(gx, 0.14, 0.86) * RECT_SIZE)
-                cy = int(np.clip(gy, 0.14, 0.86) * RECT_SIZE)
-                cv2.circle(img, (cx, cy), pip_r, pip_bgr, -1, lineType=cv2.LINE_AA)
-        else:
-            mode = int(rng.integers(0, 4))
-            if mode == 0:
-                for _ in range(int(rng.integers(8, 22))):
-                    x1, y1 = int(rng.integers(5, 110)), int(rng.integers(5, 110))
-                    cv2.rectangle(img, (x1, y1), (x1 + 14, y1 + 8), pip_bgr, -1)
-            elif mode == 1:
-                for _ in range(int(rng.integers(2, 8))):
-                    cx, cy = int(rng.integers(16, 112)), int(rng.integers(16, 112))
-                    cv2.circle(img, (cx, cy), int(rng.integers(4, 13)), pip_bgr, -1)
-            elif mode == 2:
-                pass
-            else:
-                cv2.line(img, (0, 20), (128, 110), pip_bgr, 18)
-
-        if rng.random() < 0.45:
-            img = cv2.GaussianBlur(img, (3, 3), 0)
-        noise = rng.normal(0, 4.5, size=img.shape)
-        img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-        return img
-
-    def _bootstrap_and_save(self):
-        rng = np.random.default_rng(2032)
-        X, y = [], []
-
-        for _ in range(540):
-            face = int(rng.integers(1, 7))
-            pos_img = self._synthesize_sample(face, is_positive=True, rng=rng)
-            pips = extract_rectified_pips(pos_img)
-            _, _, err = match_canonical_3x3_grid(pips)
-            X.append(extract_die_features(pos_img, pips=pips, snap_err=err))
-            y.append(1)
-
-            neg_img = self._synthesize_sample(face, is_positive=False, rng=rng)
-            npips = extract_rectified_pips(neg_img)
-            _, _, nerr = match_canonical_3x3_grid(npips)
-            X.append(extract_die_features(neg_img, pips=npips, snap_err=nerr))
-            y.append(0)
-
-        clf = ExtraTreesClassifier(n_estimators=90, max_depth=11, random_state=42)
-        clf.fit(np.array(X, dtype=np.float32), np.array(y, dtype=np.int32))
-        self.model = clf
-        try:
-            MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-            joblib.dump(clf, MODEL_PATH)
-        except Exception:
-            pass
-
-    def predict_die_probability(self, rect_bgr, pips, snap_err):
-        feats = extract_die_features(rect_bgr, pips=pips, snap_err=snap_err)
-        if self.model is not None:
-            prob = float(self.model.predict_proba(feats.reshape(1, -1))[0][1])
-            return prob
-
-        uniform_ratio = feats[0]
-        border_uniform = feats[4]
-        mean_circ = feats[7]
-        if uniform_ratio < 0.54 or border_uniform < 0.55 or mean_circ < 0.55 or snap_err > 0.16:
-            return 0.0
-        return float(np.clip(0.45 * uniform_ratio + 0.30 * mean_circ + 0.25 * (1.0 - snap_err / 0.18), 0.0, 1.0))
-
-
-_GATE_CLASSIFIER = None
-
-
-def get_die_gate_classifier():
-    global _GATE_CLASSIFIER
-    if _GATE_CLASSIFIER is None:
-        _GATE_CLASSIFIER = DieGateClassifier()
-    return _GATE_CLASSIFIER
-
-
-def verify_and_classify_die(crop_bgr, min_die_prob=0.52):
+def verify_and_classify_die(crop_bgr, min_die_prob=0.50):
     if crop_bgr is None or crop_bgr.size == 0:
         return False, None, 0.0
 
     h, w = crop_bgr.shape[:2]
     crops_to_try = [crop_bgr]
     if h >= 32 and w >= 28:
-        crops_to_try.append(crop_bgr[: int(h * 0.76), :])
+        crops_to_try.append(crop_bgr[: int(h * 0.78), :])
 
-    gate = get_die_gate_classifier()
     best_result = (False, None, 0.0)
 
     for sub_crop in crops_to_try:
@@ -489,7 +323,7 @@ def verify_and_classify_die(crop_bgr, min_die_prob=0.52):
         if face_val is None:
             continue
 
-        die_prob = gate.predict_die_probability(rect, pips, snap_err)
+        die_prob = _score_die_face_body(rect, pips, snap_err)
         if die_prob >= min_die_prob:
             final_conf = round(0.55 * die_prob + 0.45 * align_score, 3)
             if final_conf > best_result[2]:
